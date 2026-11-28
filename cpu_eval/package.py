@@ -488,6 +488,9 @@ PHASE2_GPU_PROBE_TRAIN_CONFIG = {
 PHASE2_GPU_FULL_TRAIN_CONFIG = {
     **PHASE2_GPU_PROBE_TRAIN_CONFIG,
     "min_update_steps": 8192,
+    "entropy_coef": 0.015,
+    "kscb_aux_coef": 0.04,
+    "kscb_aux_steps": 2,
     "critic_warmup_updates": 6,
     "critic_replay_capacity": 65536,
     "critic_replay_samples": 16384,
