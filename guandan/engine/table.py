@@ -36,18 +36,17 @@ class Table:
         self.deck_data = deck_data
         self.first_player = first_player
 
-        if self.deck_data is None:
-            for i in range(2):
-                digital_form = 0x0101
-                for s in Card.SUITS:
-                    for r in Card.RANKS[2:]:
-                        digital_form += 1
-                        self.__cards.append(Card(s, r, digital_form))
-                    digital_form = digital_form & 0x0F01
-                    digital_form += 0x0101
-                self.__cards.append(Card('S', 'B', 0x0110))  # small joker
-                self.__cards.append(Card('H', 'R', 0x0211))  # big joker
-        else:
+        for i in range(2):
+            digital_form = 0x0101
+            for s in Card.SUITS:
+                for r in Card.RANKS[2:]:
+                    digital_form += 1
+                    self.__cards.append(Card(s, r, digital_form))
+                digital_form = digital_form & 0x0F01
+                digital_form += 0x0101
+            self.__cards.append(Card('S', 'B', 0x0110))  # small joker
+            self.__cards.append(Card('H', 'R', 0x0211))  # big joker
+        if self.deck_data is not None:
             assert len(self.deck_data) == 108
             self.deck = parse(self.deck_data)
 
@@ -308,6 +307,8 @@ class Table:
             for tribute_tuple in self.settlement.tri_cards:
                 tribute_pos, to, card = tribute_tuple
                 self.players[to].add_card(card, self.rank)
+                if card == "H{}".format(self.rank):
+                    self.players[to].hearts_num += 1
             if len(self.settlement.tri_cards) != 2:
                 self.settlement.first_play = self.settlement.fourth
             self.notify_tribute(pending_messages)
@@ -348,6 +349,8 @@ class Table:
             for bck_tuple in self.settlement.bck_cards:
                 _, to, card = bck_tuple
                 self.players[to].add_card(card, self.rank)
+                if card == "H{}".format(self.rank):
+                    self.players[to].hearts_num += 1
             self.notify_back(pending_messages)
             self.settlement.index = 0
             self.state.current_pos = -1

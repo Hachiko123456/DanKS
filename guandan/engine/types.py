@@ -221,6 +221,14 @@ class Player:
 
     def less_than_ten(self, current_rank):
         cards = [str(c) for c in self.hand_cards if c.digital & 0x00FF <= 10]
+        if not cards and self.hand_cards:
+            wild_card = "H{}".format(current_rank)
+            pool = [c for c in self.hand_cards if str(c) != wild_card] or list(self.hand_cards)
+            lowest = pool[0]
+            for c in pool[1:]:
+                if cmp_hand(c, lowest, current_rank, False):
+                    lowest = c
+            cards = [str(c) for c in pool if c.rank == lowest.rank]
         return [["back", "back", [k]] for k in Counter(cards).keys()]
 
 

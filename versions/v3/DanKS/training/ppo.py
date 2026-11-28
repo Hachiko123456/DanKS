@@ -32,6 +32,8 @@ class PPOConfig:
     dual_clip: float | None = 3.0
     amp: bool = False
     amp_dtype: torch.dtype = torch.bfloat16
+    ref_kl_coef: float = 0.0
+    stop_on_nonfinite: bool = True
 
     def __post_init__(self) -> None:
         if len(self.team_belief_pos_weights) != TEAM_BELIEF_TARGET_DIM or any(
@@ -45,6 +47,8 @@ class PPOConfig:
 
 
 def masked_categorical(logits: torch.Tensor, mask: torch.Tensor) -> torch.distributions.Categorical:
+    if not bool((mask.sum(dim=-1) > 0).all()):
+        raise ValueError("masked_categorical received a row with zero valid actions")
     mask_value = torch.finfo(logits.dtype).min
     return torch.distributions.Categorical(logits=logits.masked_fill(mask <= 0, mask_value))
 
@@ -159,7 +163,32 @@ class Top10PPOAgent:
         history: torch.Tensor | None = None,
         team_belief_labels: torch.Tensor | None = None,
         team_belief_mask: torch.Tensor | None = None,
+        ref_logits: torch.Tensor | None = None,
+        value_only: bool = False,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        if not bool((mask.sum(dim=-1) > 0).all()):
+            raise ValueError("PPO batch contains a row with zero valid candidates")
+        if value_only:
+            value_forward = getattr(self.model, "value_forward", None)
+            if value_forward is not None:
+                value = value_forward(state, candidates, mask, history)
+            else:
+                _logits, value = self.model(state, candidates, mask, history)
+            value_loss = 0.5 * F.mse_loss(value, returns)
+            loss = self.config.value_coef * value_loss
+            zero = loss.new_zeros(())
+            info = {
+                "loss": loss.detach(),
+                "policy_loss": zero,
+                "value_loss": value_loss.detach(),
+                "entropy": zero,
+                "kl": zero,
+                "ref_kl": zero,
+                "clip_rate": zero,
+                "team_belief_loss": zero,
+                "team_belief_accuracy": zero,
+            }
+            return loss, info
         belief_logits = None
         if team_belief_labels is not None:
             if team_belief_mask is None:
@@ -187,6 +216,17 @@ class Top10PPOAgent:
         policy_loss = -surrogate.mean()
         value_loss = 0.5 * F.mse_loss(value, returns)
         entropy = pi.entropy().mean()
+        ref_kl = logits.new_zeros(())
+        if self.config.ref_kl_coef > 0.0 and ref_logits is not None:
+            if ref_logits.shape != logits.shape:
+                raise ValueError(f"ref_logits shape {tuple(ref_logits.shape)} != logits shape {tuple(logits.shape)}")
+            valid_f = (mask > 0).to(logits.dtype)
+            mask_value = torch.finfo(logits.dtype).min
+            pi_log_probs = F.log_softmax(logits.masked_fill(mask <= 0, mask_value), dim=-1)
+            ref_log_probs = F.log_softmax(ref_logits.to(logits.dtype).masked_fill(mask <= 0, mask_value), dim=-1)
+            pi_probs = pi_log_probs.exp() * valid_f
+            kl_terms = torch.where(mask > 0, pi_probs * (pi_log_probs - ref_log_probs), logits.new_zeros(()))
+            ref_kl = kl_terms.sum(dim=-1).mean()
         team_belief_loss = logits.new_zeros(())
         team_belief_accuracy = logits.new_zeros(())
         target_metric_names = tuple(
@@ -244,6 +284,7 @@ class Top10PPOAgent:
             + self.config.value_coef * value_loss
             - self.config.entropy_coef * entropy
             + self.config.team_belief_coef * team_belief_loss
+            + self.config.ref_kl_coef * ref_kl
         )
 
         with torch.no_grad():
@@ -255,6 +296,7 @@ class Top10PPOAgent:
             "value_loss": value_loss.detach(),
             "entropy": entropy.detach(),
             "kl": approx_kl.detach(),
+            "ref_kl": ref_kl.detach(),
             "clip_rate": clip_rate.detach(),
             "team_belief_loss": team_belief_loss.detach(),
             "team_belief_accuracy": team_belief_accuracy.detach(),
@@ -262,13 +304,15 @@ class Top10PPOAgent:
         }
         return loss, info
 
-    def update(self, batch: dict[str, torch.Tensor]) -> dict[str, float]:
+    def update(self, batch: dict[str, torch.Tensor], *, value_only: bool = False) -> dict[str, float]:
         adv = batch["advantage"]
         batch = dict(batch)
-        batch["advantage"] = (adv - adv.mean()) / (adv.std(unbiased=False) + 1.0e-8)
+        if not value_only:
+            batch["advantage"] = (adv - adv.mean()) / (adv.std(unbiased=False) + 1.0e-8)
 
         last_info: dict[str, torch.Tensor] | None = None
         iters_done = 0
+        skipped_nonfinite = 0
         for iteration in range(self.config.train_iters):
             if type(self.optimizer).__module__.startswith("torch_npu.optim"):
                 # torch_npu fused optimizers reject set_to_none=True.
@@ -291,16 +335,33 @@ class Top10PPOAgent:
                     batch.get("history"),
                     batch.get("team_belief_labels"),
                     batch.get("team_belief_mask"),
+                    batch.get("ref_logits"),
+                    value_only=value_only,
                 )
+            if self.config.stop_on_nonfinite and not bool(torch.isfinite(loss)):
+                skipped_nonfinite += 1
+                last_info = info
+                break
             should_check_kl = (
-                (iteration + 1) % max(1, self.config.kl_check_interval) == 0
-                or iteration + 1 == self.config.train_iters
+                not value_only
+                and (
+                    (iteration + 1) % max(1, self.config.kl_check_interval) == 0
+                    or iteration + 1 == self.config.train_iters
+                )
             )
             if should_check_kl and float(info["kl"].detach().cpu()) > 1.5 * self.config.target_kl:
                 last_info = info
                 break
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+            grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+            if self.config.stop_on_nonfinite and not bool(torch.isfinite(grad_norm)):
+                if type(self.optimizer).__module__.startswith("torch_npu.optim"):
+                    self.optimizer.zero_grad()
+                else:
+                    self.optimizer.zero_grad(set_to_none=True)
+                skipped_nonfinite += 1
+                last_info = info
+                break
             self.optimizer.step()
             last_info = info
             iters_done += 1
@@ -308,6 +369,7 @@ class Top10PPOAgent:
         assert last_info is not None
         out = {key: float(value.detach().cpu().item()) for key, value in last_info.items()}
         out["iters"] = float(iters_done)
+        out["skipped_nonfinite"] = float(skipped_nonfinite)
         return out
 
 
@@ -323,6 +385,7 @@ def tensor_batch(data: dict[str, Any], device: torch.device) -> dict[str, torch.
         "returns": torch.float32,
         "team_belief_labels": torch.float32,
         "team_belief_mask": torch.float32,
+        "ref_logits": torch.float32,
     }
     return {
         key: torch.as_tensor(data[key], dtype=dtype, device=device)

@@ -34,9 +34,9 @@ def npu_available() -> bool:
 def resolve_device(value: str) -> torch.device:
     if value == "auto":
         if npu_available():
-            return torch.device("npu")
+            return torch.device("npu:0")
         if torch.cuda.is_available():
-            return torch.device("cuda")
+            return torch.device("cuda:0")
         return torch.device("cpu")
 
     # With backend auto-loading disabled, torch does not recognize the private
@@ -48,8 +48,13 @@ def resolve_device(value: str) -> torch.device:
     if requested.type == "npu":
         if not npu_available():
             raise RuntimeError("NPU requested, but torch.npu.is_available() is false.")
-    if requested.type == "cuda" and not torch.cuda.is_available():
-        raise RuntimeError("CUDA requested, but torch.cuda.is_available() is false.")
+        if requested.index is None:
+            requested = torch.device("npu:0")
+    if requested.type == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA requested, but torch.cuda.is_available() is false.")
+        if requested.index is None:
+            requested = torch.device("cuda:0")
     return requested
 
 

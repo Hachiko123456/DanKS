@@ -442,6 +442,158 @@ def build_phase1(output, **kwargs):
     return build(output, profile="phase1", **kwargs)
 
 
+PHASE2_GPU_PROBE_TRAIN_CONFIG = {
+    "num_workers": 3,
+    "tables_per_worker": 8,
+    "infer_batch": 32,
+    "retrieval_budget_sec": 1.0,
+    "tribute_ratio": 0.5,
+    "rounds_per_segment": 3,
+    "min_update_steps": 4096,
+    "batch_size": 1024,
+    "epochs": 2,
+    "train_iters": 2,
+    "lr": 1.0e-5,
+    "clip_ratio": 0.08,
+    "target_kl": 0.025,
+    "entropy_coef": 0.015,
+    "team_belief_coef": 0.05,
+    "ref_kl_coef": 0.01,
+    "critic_warmup_updates": 4,
+    "league_add_every": 6,
+    "save_every_updates": 3,
+    "keep_snapshots": 3,
+    "max_updates": 12,
+    "max_hours": 1.25,
+    "seed": 2026,
+}
+
+
+def build_phase2_train(
+    output,
+    *,
+    owner="hachiko123",
+    danks_root=None,
+    danks_checkpoint=None,
+    template=None,
+    train_config=None,
+):
+    """Build a private Kaggle T4x2 GPU training/probe payload & kernel bundle."""
+    if not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,49}", owner) is None:
+        raise ValueError("owner must be one Kaggle account name")
+    danks_root = _no_links(danks_root or PROJECT_ROOT).resolve(strict=True)
+    checkpoint = _no_links(danks_checkpoint or _default_checkpoint()).resolve(strict=True)
+    template = _no_links(template or PROJECT_ROOT / "kaggle/gpu_phase2_train.py")
+    package = next((path for path in (
+        danks_root / "versions/v3/DanKS", danks_root / "DanKS", danks_root,
+    ) if (path / "__init__.py").is_file()), None)
+    if package is None:
+        raise FileNotFoundError("DanKS V3 source package was not found")
+    guandan_package = danks_root / "guandan"
+    if not (guandan_package / "__init__.py").is_file():
+        raise FileNotFoundError("Root guandan engine package was not found")
+    if _sha256_file(checkpoint) != WEIGHT_HASHES["danks"]:
+        raise ValueError("danks checkpoint SHA256 mismatch")
+
+    files = {}
+
+    def add(name, path):
+        _relative_name(name)
+        if _private_path(name):
+            raise ValueError(f"Private artifact cannot enter payload: {name}")
+        if name in files or any(_path_key(name) == _path_key(old) for old in files):
+            raise ValueError(f"Duplicate payload source: {name}")
+        path = _no_links(path)
+        if not path.is_file() or not stat.S_ISREG(path.stat().st_mode):
+            raise FileNotFoundError(f"Missing regular payload source: {path}")
+        files[name] = path
+
+    extensions = {".py", ".cpp", ".c", ".cc", ".cxx", ".h", ".hpp"}
+    for relative, path in _walk(package):
+        if Path(relative).suffix in extensions or Path(relative).name == "CMakeLists.txt":
+            add("upstream/danks/DanKS/" + relative, path)
+    if (package.parent / "pyproject.toml").is_file():
+        add("upstream/danks/pyproject.toml", _source(package.parent, "pyproject.toml"))
+    for relative, path in _walk(guandan_package):
+        if Path(relative).suffix == ".py":
+            add("upstream/guandan/guandan/" + relative, path)
+    add("weights/top10_selector_v3_online.pt", checkpoint)
+
+    for label, root in (("danks", danks_root), ("danks-train", _weight_license_root(checkpoint))):
+        v3 = root / "versions/v3"
+        roots = [("", root), ("versions/v3/", v3)] if v3.is_dir() and v3 != root else [("", root)]
+        for prefix, directory in roots:
+            entries = ((p.name, p) for p in directory.iterdir()) if not prefix else _walk(directory)
+            for relative, path in entries:
+                if path.is_file() and _license_file(path.name):
+                    add("licenses/" + label + "/" + prefix + relative, path)
+
+    tcfg = dict(PHASE2_GPU_PROBE_TRAIN_CONFIG)
+    if train_config:
+        tcfg.update(train_config)
+    config = {
+        "schema": "danks_gpu_phase2_train_v1",
+        "sources": {"danks": "upstream/danks", "guandan": "upstream/guandan"},
+        "weights": {"danks": {"path": "weights/top10_selector_v3_online.pt", "sha256": WEIGHT_HASHES["danks"]}},
+        "train": tcfg,
+    }
+
+    _render_template(template, "0" * 64, "0" * 64)
+    output = _no_links(output)
+    dataset, kernel = output / "dataset", output / "kernel"
+    if os.path.lexists(dataset) or os.path.lexists(kernel):
+        raise FileExistsError("Choose a fresh output: dataset/kernel already exists")
+    dataset.mkdir(parents=True)
+    kernel.mkdir()
+    manifest = {"schema": MANIFEST_SCHEMA, "files": {}}
+    archive = dataset / "payload.zip"
+
+    def write_member(zipped, name, source):
+        info = zipfile.ZipInfo(name, (2026, 11, 28, 0, 0, 0))
+        info.create_system = 3
+        info.external_attr = (stat.S_IFREG | 0o644) << 16
+        info.compress_type = zipfile.ZIP_DEFLATED
+        digest = hashlib.sha256()
+        with zipped.open(info, "w") as target:
+            if isinstance(source, bytes):
+                target.write(source)
+                digest.update(source)
+            else:
+                with source.open("rb") as handle:
+                    for block in iter(lambda: handle.read(_BLOCK), b""):
+                        target.write(block)
+                        digest.update(block)
+        return digest.hexdigest()
+
+    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as zipped:
+        for relative, path in sorted(files.items()):
+            manifest["files"][relative] = write_member(zipped, relative, path)
+        manifest["files"]["config.json"] = write_member(zipped, "config.json", _json_bytes(config))
+        manifest_sha = write_member(zipped, "payload_manifest.json", _json_bytes(manifest))
+
+    payload_sha = _sha256_file(archive)
+    suffix = payload_sha[:16]
+    dataset_id = f"{owner}/danks-phase2-gpu-train-payload-{suffix}"
+    kernel_id = f"{owner}/danks-phase2-gpu-probe-{suffix}"
+    dataset_metadata = {
+        "id": dataset_id, "title": f"DanKS Phase2 GPU Train Payload {suffix}",
+        "isPrivate": True, "licenses": [{"name": "other"}],
+        "description": "Private Phase 2 incremental PPO training sources and pinned v0.1.1 init checkpoint.",
+    }
+    kernel_metadata = {
+        "id": kernel_id, "title": f"DanKS Phase2 GPU Probe {suffix}",
+        "code_file": "gpu_phase2_train.py", "language": "python", "kernel_type": "script",
+        "is_private": True, "enable_gpu": True, "enable_tpu": False, "enable_internet": True,
+        "dataset_sources": [dataset_id], "competition_sources": [], "kernel_sources": [],
+    }
+    (dataset / "dataset-metadata.json").write_bytes(_json_bytes(dataset_metadata))
+    (kernel / "kernel-metadata.json").write_bytes(_json_bytes(kernel_metadata))
+    (kernel / "gpu_phase2_train.py").write_text(
+        _render_template(template, payload_sha, manifest_sha), encoding="utf-8")
+    return dict(dataset_id=dataset_id, kernel_id=kernel_id, payload_sha256=payload_sha,
+                manifest_sha256=manifest_sha, output=str(output), config=config)
+
+
 def _unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -551,11 +703,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output")
     parser.add_argument("--owner", default="hachiko123")
-    parser.add_argument("--profile", choices=("round_robin", "phase1"), default="round_robin")
+    parser.add_argument("--profile", choices=("round_robin", "phase1", "phase2_train"), default="round_robin")
     for name in ("danks-root", "arena-root", "rlcard-root", "fabledan-root", "danks-checkpoint", "template"):
         parser.add_argument("--" + name)
     args = vars(parser.parse_args())
-    print(json.dumps(build(**args), ensure_ascii=False, sort_keys=True, indent=2))
+    if args["profile"] == "phase2_train":
+        out = build_phase2_train(
+            args["output"],
+            owner=args["owner"],
+            danks_root=args["danks_root"],
+            danks_checkpoint=args["danks_checkpoint"],
+            template=args["template"],
+        )
+    else:
+        out = build(**args)
+    print(json.dumps(out, ensure_ascii=False, sort_keys=True, indent=2))
 
 
 if __name__ == "__main__":

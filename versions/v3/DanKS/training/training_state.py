@@ -104,6 +104,7 @@ def load_optimizer_training_state(
     expected_model_type: str,
     expected_model_config: dict[str, Any],
     expected_optimizer_config: dict[str, Any],
+    allow_lr_override: bool = False,
 ) -> Path | None:
     """Restore Adam state, accepting legacy model-only checkpoints."""
 
@@ -142,15 +143,26 @@ def load_optimizer_training_state(
             f"optimizer model_config mismatch in {sidecar}: "
             f"{payload.get('model_config')!r} != {expected_model_config!r}"
         )
-    if payload.get("optimizer_config") != expected_optimizer_config:
+    saved_opt_cfg = payload.get("optimizer_config")
+    if allow_lr_override and isinstance(saved_opt_cfg, dict):
+        saved_cmp = {k: v for k, v in saved_opt_cfg.items() if k != "lr"}
+        expected_cmp = {k: v for k, v in expected_optimizer_config.items() if k != "lr"}
+        cfg_matches = saved_cmp == expected_cmp
+    else:
+        cfg_matches = saved_opt_cfg == expected_optimizer_config
+    if not cfg_matches:
         raise ValueError(
             f"optimizer configuration mismatch in {sidecar}: "
-            f"{payload.get('optimizer_config')!r} != "
+            f"{saved_opt_cfg!r} != "
             f"{expected_optimizer_config!r}"
         )
     state_dict = payload.get("optimizer_state_dict")
     if not isinstance(state_dict, dict):
         raise ValueError(f"optimizer_state_dict is missing from {sidecar}")
     optimizer.load_state_dict(state_dict)
+    if allow_lr_override and "lr" in expected_optimizer_config:
+        new_lr = float(expected_optimizer_config["lr"])
+        for group in optimizer.param_groups:
+            group["lr"] = new_lr
     zero_optimizer_grad(optimizer)
     return sidecar
