@@ -450,7 +450,9 @@ def iter_kscb_matches(
         if actual != expected_sha256:
             raise ValueError(f"KSCB SHA-256 mismatch: {actual} != {expected_sha256}")
     yielded = 0
-    opener = gzip.open if str(path).endswith(".gz") else open
+    with path.open("rb") as probe:
+        is_gz = probe.read(2) == b"\x1f\x8b"
+    opener = gzip.open if is_gz else open
     with opener(path, "rt", encoding="utf-8") as stream:
         for line in stream:
             match = json.loads(line)

@@ -668,7 +668,8 @@ def build_kscb_extract(
     for relative, path in _walk(guandan_package):
         if Path(relative).suffix == ".py":
             add("upstream/guandan/guandan/" + relative, path)
-    add("datasets/guandan_matches.jsonl.gz", kscb_path)
+    # Use non-.gz suffix so Kaggle dataset extraction does not auto-gunzip and break SHA-256 verification.
+    add("datasets/guandan_matches.kscb_gz", kscb_path)
 
     ecfg = dict(KSCB_EXTRACT_CONFIG)
     if extract_config:
@@ -676,7 +677,7 @@ def build_kscb_extract(
     config = {
         "schema": "danks_cpu_kscb_extract_v1",
         "sources": {"danks": "upstream/danks", "guandan": "upstream/guandan"},
-        "kscb": {"path": "datasets/guandan_matches.jsonl.gz", "sha256": KSCB_DATASET_SHA256},
+        "kscb": {"path": "datasets/guandan_matches.kscb_gz", "sha256": KSCB_DATASET_SHA256},
         "extract": ecfg,
     }
     return _write_bound_bundle(

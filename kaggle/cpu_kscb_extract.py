@@ -115,7 +115,9 @@ def load_payload(input_root, destination):
     expected = set(files) | {"payload_manifest.json"}
     actual = {p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file()}
     if actual != expected:
-        raise ValueError("Expanded payload has unknown or missing members")
+        missing = sorted(expected - actual)[:10]
+        extra = sorted(actual - expected)[:10]
+        raise ValueError(f"Expanded payload has unknown or missing members: missing={missing}, extra={extra}")
     if destination.exists():
         raise ValueError("Payload destination must be fresh")
     destination.mkdir(parents=True)

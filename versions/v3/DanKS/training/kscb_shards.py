@@ -84,6 +84,17 @@ def _encode_flags(
     return f
 
 
+def _is_gzip_file(path: Path) -> bool:
+    with path.open("rb") as handle:
+        return handle.read(2) == b"\x1f\x8b"
+
+
+def _open_kscb_text(path: Path):
+    if _is_gzip_file(path):
+        return gzip.open(path, "rt", encoding="utf-8")
+    return path.open("rt", encoding="utf-8")
+
+
 def _safe_fp16(arr: np.ndarray) -> np.ndarray:
     arr32 = np.asarray(arr, dtype=np.float32)
     arr32 = np.nan_to_num(arr32, nan=0.0, posinf=65000.0, neginf=-65000.0)
@@ -334,9 +345,8 @@ def extract_kscb_shards(
     }
 
     # Partition raw match lines BY SPLIT so already-full splits never waste CPU work!
-    opener = gzip.open if str(dataset_path).endswith(".gz") else open
     lines_by_split: dict[str, list[str]] = {sp: [] for sp in splits}
-    with opener(dataset_path, "rt", encoding="utf-8") as stream:
+    with _open_kscb_text(dataset_path) as stream:
         for line in stream:
             if not line.strip():
                 continue
