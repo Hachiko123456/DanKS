@@ -6,6 +6,7 @@ determinizations, but is not a strategy-fusion-free imperfect-information solver
 """
 
 from __future__ import annotations
+import inspect
 import math
 import time
 from dataclasses import dataclass
@@ -602,6 +603,7 @@ def exhaustive_determinization_action(
     minimum_paired_regret_min: float = 0.0,
     minimum_win_probability_margin: float = 0.0,
     root_action_solver: Callable[..., dict[str, Any]] | None = None,
+    deadline: float | None = None,
 ) -> ExhaustiveDeterminizationResult:
     """Solve every requested root action over every legal hidden allocation."""
     max_allocations = _validate_positive_integer("max_allocations", max_allocations)
@@ -724,9 +726,44 @@ def exhaustive_determinization_action(
     changed_groups_by_role: tuple[tuple[str, int], ...] = ()
     zero_weight_groups = 0
     bound_pruned_actions = bound_pruned_world_branches = 0
+    solver = (
+        benchmark.solve_root_actions
+        if root_action_solver is None
+        else root_action_solver
+    )
+    solver_accepts_deadline = False
+    if deadline is not None:
+        try:
+            params = inspect.signature(solver).parameters
+            solver_accepts_deadline = "deadline" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            solver_accepts_deadline = False
     for allocation_index, (allocation, physical_weight) in enumerate(
         zip(allocations, allocation_weights, strict=True)
     ):
+        if deadline is not None and time.perf_counter() >= deadline:
+            return _incomplete(
+                status="time_budget_exceeded",
+                chosen_index=chosen_index,
+                total_allocations=total_allocations,
+                total_physical_allocations=total_physical_allocations,
+                completed_allocations=len(values_by_allocation),
+                completed_physical_weight=sum(completed_weights),
+                root_action_count=len(root_indices),
+                nodes=nodes,
+                policy_decisions=policy_decisions,
+                started=started,
+                reason=f"wall-clock deadline reached before allocation {allocation_index}",
+                expanded_actions=expanded_actions,
+                cutoffs=cutoffs,
+                cache_lookups=cache_lookups,
+                cache_hits=cache_hits,
+                cache_entries=cache_entries,
+                belief_contract=UNIFORM_BELIEF_CONTRACT,
+                belief_diagnostics=oracle_diagnostics,
+            )
         remaining_nodes = max_total_nodes - nodes
         if remaining_nodes <= 0:
             return _incomplete(
@@ -751,14 +788,20 @@ def exhaustive_determinization_action(
             )
         allocation_budget = min(max_nodes_per_allocation, remaining_nodes)
         with information_module.temporary_hidden_hands(env, actor_seat, allocation):
-            solver = (
-                benchmark.solve_root_actions
-                if root_action_solver is None
-                else root_action_solver
-            )
-            solved = solver(
-                env, root_indices, allocation_budget, table, reward_by_order, True
-            )
+            if solver_accepts_deadline:
+                solved = solver(
+                    env,
+                    root_indices,
+                    allocation_budget,
+                    table,
+                    reward_by_order,
+                    True,
+                    deadline=deadline,
+                )
+            else:
+                solved = solver(
+                    env, root_indices, allocation_budget, table, reward_by_order, True
+                )
         rule_after = benchmark.state_key(env, root_team)
         restoration_after = restoration_key(env, root_team)
         if rule_after != before or restoration_after != restoration_before:
@@ -780,8 +823,18 @@ def exhaustive_determinization_action(
         cache_hits += int(solved.get("cache_hits", 0))
         cache_entries = max(cache_entries, int(solved.get("cache_entries", 0)))
         if solved.get("status") != "ok":
+            incomplete_status = (
+                "time_budget_exceeded"
+                if solved.get("status") == "time_budget_exceeded"
+                else "node_budget_exceeded"
+            )
+            incomplete_msg = (
+                f"allocation {allocation_index} exceeded wall-clock deadline"
+                if incomplete_status == "time_budget_exceeded"
+                else f"allocation {allocation_index} did not complete within {allocation_budget} nodes"
+            )
             return _incomplete(
-                status="node_budget_exceeded",
+                status=incomplete_status,
                 chosen_index=chosen_index,
                 total_allocations=total_allocations,
                 total_physical_allocations=total_physical_allocations,
@@ -791,7 +844,7 @@ def exhaustive_determinization_action(
                 nodes=nodes,
                 policy_decisions=policy_decisions,
                 started=started,
-                reason=f"allocation {allocation_index} did not complete within {allocation_budget} nodes",
+                reason=incomplete_msg,
                 expanded_actions=expanded_actions,
                 cutoffs=cutoffs,
                 cache_lookups=cache_lookups,

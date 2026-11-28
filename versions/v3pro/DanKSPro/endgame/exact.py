@@ -164,9 +164,14 @@ class SearchStats:
     nodes: int = 0
     expanded_actions: int = 0
     cutoffs: int = 0
+    deadline: float | None = None
 
 
 class NodeBudgetExceeded(RuntimeError):
+    pass
+
+
+class TimeBudgetExceeded(RuntimeError):
     pass
 
 
@@ -607,6 +612,9 @@ def minimax(
     stats.nodes += 1
     if stats.nodes > stats.max_nodes:
         raise NodeBudgetExceeded
+    if stats.deadline is not None and (stats.nodes & 63) == 0:
+        if time.perf_counter() >= stats.deadline:
+            raise TimeBudgetExceeded
 
     key = state_key(env, root_team)
     alpha_original, beta_original = alpha, beta
@@ -671,16 +679,20 @@ def _solve_root_actions(
     reward_by_order: Any,
     domain_order: bool,
     transition_context: Any,
+    *,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     root_team = int(env.state.current_pos) % 2
     before = state_key(env, root_team)
-    stats = SearchStats(max_nodes=max_nodes)
+    stats = SearchStats(max_nodes=max_nodes, deadline=deadline)
     start_hits = table.hits
     start_lookups = table.lookups
     started = time.perf_counter()
     values: dict[int, float] = {}
     try:
         for raw_index in root_indices:
+            if deadline is not None and time.perf_counter() >= deadline:
+                raise TimeBudgetExceeded
             index = int(raw_index)
             with transition_context(env, index, before, root_team, "root") as messages:
                 order = terminal_order(messages)
@@ -710,6 +722,17 @@ def _solve_root_actions(
             "cache_entries": len(table.entries),
             "elapsed_sec": time.perf_counter() - started,
         }
+    except TimeBudgetExceeded:
+        return {
+            "status": "time_budget_exceeded",
+            "nodes": stats.nodes,
+            "expanded_actions": stats.expanded_actions,
+            "cutoffs": stats.cutoffs,
+            "cache_lookups": table.lookups - start_lookups,
+            "cache_hits": table.hits - start_hits,
+            "cache_entries": len(table.entries),
+            "elapsed_sec": time.perf_counter() - started,
+        }
     return {
         "status": "ok",
         "values": values,
@@ -730,6 +753,8 @@ def solve_root_actions(
     table: ExactTranspositionTable,
     reward_by_order: Any,
     domain_order: bool,
+    *,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     return _solve_root_actions(
         env,
@@ -739,6 +764,7 @@ def solve_root_actions(
         reward_by_order,
         domain_order,
         reversible_transition,
+        deadline=deadline,
     )
 
 
@@ -749,6 +775,8 @@ def solve_root_actions_transactional(
     table: ExactTranspositionTable,
     reward_by_order: Any,
     domain_order: bool,
+    *,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Search with one full root snapshot and compact per-edge restoration."""
 
@@ -764,6 +792,7 @@ def solve_root_actions_transactional(
             reward_by_order,
             domain_order,
             transactional_reversible_transition,
+            deadline=deadline,
         )
     finally:
         snapshot.restore(env)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections import Counter, OrderedDict
 from functools import lru_cache
 from itertools import combinations
@@ -691,8 +692,24 @@ class FullSearchPartitioner:
             native_buckets[key_items[0][0]].append(encoded)
         return group_entries, start, {}, native_buckets
 
-    def generate_top(self, hand_cards: Iterable[str], ctx: RetrievalContext, max_partitions: int = 8) -> list[Partition]:
+    def generate_top(
+        self,
+        hand_cards: Iterable[str],
+        ctx: RetrievalContext,
+        max_partitions: int = 8,
+        *,
+        deadline: float | None = None,
+        precomputed_groups: Iterable[CardGroup] | None = None,
+        beam_width_override: int | None = None,
+        exhaustive_threshold_override: int | None = None,
+    ) -> list[Partition]:
         cards = normalize_cards(hand_cards)
+        effective_beam_width = self.beam_width if beam_width_override is None else max(1, int(beam_width_override))
+        effective_exhaustive_threshold = (
+            self.exhaustive_top_threshold
+            if exhaustive_threshold_override is None
+            else max(0, int(exhaustive_threshold_override))
+        )
         hand_count_window = self._env_int("DANKS_PARTITION_HAND_COUNT_WINDOW", -1)
         hand_count_window_min_hand = self._env_int("DANKS_PARTITION_HAND_COUNT_WINDOW_MIN_HAND", 0)
         effective_hand_count_window = hand_count_window if len(cards) >= hand_count_window_min_hand else -1
@@ -700,8 +717,8 @@ class FullSearchPartitioner:
             "top",
             "effective_hand_count_v1",
             max_partitions,
-            self.exhaustive_top_threshold,
-            self.beam_width,
+            effective_exhaustive_threshold,
+            effective_beam_width,
             effective_hand_count_window,
             hand_count_window_min_hand,
             self._env_int("DANKS_PARTITION_HAND_COUNT_MAX_COVERS", 512),
@@ -710,15 +727,25 @@ class FullSearchPartitioner:
         cached = self._cache_get(self._top_cache, key)
         if cached is not None:
             return list(cached)
-        if effective_hand_count_window >= 0:
+        if effective_hand_count_window >= 0 and deadline is None:
             bounded = self._generate_top_hand_count_window(cards, ctx, max_partitions, effective_hand_count_window)
             if bounded is not None:
                 partitions = tuple(bounded)
                 self._cache_put(self._top_cache, key, partitions)
                 return list(partitions)
-        if len(cards) > self.exhaustive_top_threshold:
-            partitions = tuple(self.generate_beam_top(cards, ctx, max_partitions=max_partitions, beam_width=self.beam_width))
-            self._cache_put(self._top_cache, key, partitions)
+        if len(cards) > effective_exhaustive_threshold:
+            partitions = tuple(
+                self.generate_beam_top(
+                    cards,
+                    ctx,
+                    max_partitions=max_partitions,
+                    beam_width=effective_beam_width,
+                    deadline=deadline,
+                    precomputed_groups=precomputed_groups,
+                )
+            )
+            if deadline is None or not any(p.mode == "beam_timeout_fallback" for p in partitions):
+                self._cache_put(self._top_cache, key, partitions)
             return list(partitions)
 
         native_partitions = self._generate_top_native(cards, ctx, max_partitions)
@@ -726,6 +753,16 @@ class FullSearchPartitioner:
             partitions = tuple(native_partitions)
             self._cache_put(self._top_cache, key, partitions)
             return list(partitions)
+
+        if deadline is not None and time.perf_counter() >= deadline:
+            return self.generate_beam_top(
+                cards,
+                ctx,
+                max_partitions=max_partitions,
+                beam_width=min(effective_beam_width, 16),
+                deadline=deadline,
+                precomputed_groups=precomputed_groups,
+            )
 
         scored = [
             (self._cheap_partition_score(partition), partition)
@@ -1175,6 +1212,9 @@ class FullSearchPartitioner:
         max_partitions: int,
         prepared_inputs=None,
         beam_width: int | None = None,
+        *,
+        force_super_batch: bool = False,
+        deadline: float | None = None,
     ) -> dict[tuple[str, ...], list[Partition] | NativePartitionCovers]:
         """Run the existing bounded beam ordering for many sub-hands in C++."""
 
@@ -1197,9 +1237,12 @@ class FullSearchPartitioner:
             return out
         super_batch = (
             prepared_inputs is not None
-            and os.environ.get(
-                "DANKS_NATIVE_BEAM_SUPER_BATCH", "0"
-            ).strip().lower() in {"1", "true", "yes", "on"}
+            and (
+                force_super_batch
+                or os.environ.get(
+                    "DANKS_NATIVE_BEAM_SUPER_BATCH", "0"
+                ).strip().lower() in {"1", "true", "yes", "on"}
+            )
         )
         if super_batch:
             try:
@@ -1283,6 +1326,8 @@ class FullSearchPartitioner:
         )
         super_group_entries = prepared_inputs[0] if filter_super_universe else None
         for key in keys:
+            if deadline is not None and time.perf_counter() >= deadline:
+                break
             try:
                 # Equal-score wildcard interpretations rely on Python's stable
                 # per-hand generation order. Keep that exact local universe and
@@ -1371,6 +1416,8 @@ class FullSearchPartitioner:
         ctx: RetrievalContext,
         max_partitions: int,
         prepared_inputs=None,
+        *,
+        force_native_select: bool = False,
     ) -> dict[tuple[str, ...], list[Partition] | NativePartitionCovers]:
         """Solve bounded top covers for many sub-hands in one native call."""
 
@@ -1408,11 +1455,12 @@ class FullSearchPartitioner:
             for key in keys:
                 counts = Counter(key)
                 states.append([int(counts[card]) for card in local_cards])
-            native_select = os.environ.get(
-                "DANKS_NATIVE_SELECT_SMALL_TOP_COVERS", "0"
-            ).strip().lower() in {"1", "true", "yes", "on"} and hasattr(
-                module, "top_covers_selected_batch"
-            )
+            native_select = (
+                force_native_select
+                or os.environ.get(
+                    "DANKS_NATIVE_SELECT_SMALL_TOP_COVERS", "0"
+                ).strip().lower() in {"1", "true", "yes", "on"}
+            ) and hasattr(module, "top_covers_selected_batch")
             if native_select:
                 covers_by_hand = native_cover.top_covers_selected_batch(
                     states,
@@ -1693,12 +1741,59 @@ class FullSearchPartitioner:
         while len(cache) > self.cache_size:
             cache.popitem(last=False)
 
+    def prepare_masked_super_groups(
+        self,
+        hand_cards: Iterable[str],
+        ctx: RetrievalContext,
+    ) -> tuple[tuple[CardGroup, int, int], ...]:
+        """Generate groups once for a parent hand and attach 2-bit card masks."""
+
+        cards = normalize_cards(hand_cards)
+        groups = self._generate_groups(cards, ctx)
+        annotated: list[tuple[CardGroup, int, int]] = []
+        for group in groups:
+            req_one = group.meta.get("__require_one")
+            req_two = group.meta.get("__require_two")
+            if req_one is None or req_two is None:
+                sparse = group.meta.get("__physical_counts")
+                if sparse is None:
+                    sparse = _group_sparse_key(group.cards)
+                req_one, req_two = _sparse_requirement_masks(sparse)
+            annotated.append((group, int(req_one), int(req_two)))
+        return tuple(annotated)
+
+    @staticmethod
+    def filter_masked_super_groups(
+        masked_super_groups: tuple[tuple[CardGroup, int, int], ...],
+        subhand_cards: Iterable[str],
+    ) -> list[CardGroup]:
+        """Filter parent-hand groups to exact sub-hand matches using bitmasks."""
+
+        req_one = 0
+        req_two = 0
+        for card in subhand_cards:
+            bit = 1 << CARD_INDEX[card]
+            if req_one & bit:
+                req_two |= bit
+            else:
+                req_one |= bit
+        not_one = ~req_one
+        not_two = ~req_two
+        return [
+            group
+            for group, g_one, g_two in masked_super_groups
+            if (g_one & not_one) == 0 and (g_two & not_two) == 0
+        ]
+
     def generate_beam_top(
         self,
         hand_cards: list[str],
         ctx: RetrievalContext,
         max_partitions: int = 8,
         beam_width: int = 96,
+        *,
+        deadline: float | None = None,
+        precomputed_groups: Iterable[CardGroup] | None = None,
     ) -> list[Partition]:
         """Return bounded high-value covers for large hands.
 
@@ -1712,7 +1807,11 @@ class FullSearchPartitioner:
         if not cards:
             return [Partition(groups=(), mode="beam_top")]
 
-        groups = self._generate_groups(cards, ctx)
+        groups = (
+            list(precomputed_groups)
+            if precomputed_groups is not None
+            else self._generate_groups(cards, ctx)
+        )
         hand_counter = Counter(cards)
         # Compress absent cards while preserving the exact ALL_CARDS branch order.
         local_cards = sorted(hand_counter, key=CARD_INDEX.__getitem__)
@@ -1756,7 +1855,11 @@ class FullSearchPartitioner:
             ]
         ] = []
         max_steps = len(cards)
+        timed_out = False
         for _ in range(max_steps):
+            if deadline is not None and time.perf_counter() >= deadline:
+                timed_out = True
+                break
             next_beam: list[
                 tuple[
                     float,
@@ -1766,7 +1869,10 @@ class FullSearchPartitioner:
                     tuple[tuple[str, tuple[str, ...]], ...],
                 ]
             ] = []
-            for score, state, remaining, chosen, chosen_key in beam:
+            for item_idx, (score, state, remaining, chosen, chosen_key) in enumerate(beam):
+                if deadline is not None and (item_idx & 15) == 0 and time.perf_counter() >= deadline:
+                    timed_out = True
+                    break
                 first = next(i for i, count in enumerate(state) if count)
                 for group, group_state, group_score, group_tie_key in groups_by_first.get(first, []):
                     next_state = _subtract_sparse(state, group_state)
@@ -1788,22 +1894,36 @@ class FullSearchPartitioner:
                                 next_chosen_key,
                             )
                         )
-            if not next_beam:
+            if timed_out or not next_beam:
                 break
             next_beam.sort(key=lambda item: (-item[0], len(item[3]), item[4]))
             beam = next_beam[:beam_width]
 
         if not completed:
+            if timed_out and beam:
+                out_fallback: list[Partition] = []
+                for _score, state, _rem, chosen, _chosen_key in beam[:max_partitions]:
+                    tail_groups: list[CardGroup] = list(chosen)
+                    for idx, count in enumerate(state):
+                        if count <= 0:
+                            continue
+                        card = local_cards[idx]
+                        single = _make_group("Single", (card,), ctx, card_rank(card))
+                        tail_groups.extend([single] * count)
+                    out_fallback.append(Partition(groups=tuple(tail_groups), mode="beam_timeout_fallback"))
+                if out_fallback:
+                    return out_fallback
             return [self._singles_partition(cards, ctx)]
         completed.sort(key=lambda item: (-item[0], item[2]))
         out: list[Partition] = []
         seen = set()
+        mode = "beam_timeout_fallback" if timed_out else "beam_top"
         for _score, groups, _tie_key in completed:
             key = tuple((group.kind, group.rank, group.cards, tuple(group.meta.get("wild_as", ()))) for group in groups)
             if key in seen:
                 continue
             seen.add(key)
-            out.append(Partition(groups=groups, mode="beam_top"))
+            out.append(Partition(groups=groups, mode=mode))
             if len(out) >= max_partitions:
                 break
         return out

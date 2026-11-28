@@ -8,12 +8,47 @@ publicly consistent allocations, but is not a strategy-fusion-free solver.
 from __future__ import annotations
 
 import copy
+import math
 import random
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import sys
+import time
 
 from . import exact, exhaustive, information, recovery, tie, verifier
+
+
+@dataclass(frozen=True)
+class PureExactConfig:
+    """Opt-in expertless pure exact search for small endgames with wall-clock guard."""
+
+    enabled: bool = False
+    max_total_remaining: int = 8
+    max_allocations: int = 128
+    max_total_nodes: int = 200_000
+    max_nodes_per_allocation: int = 50_000
+    time_budget_sec: float = 0.6
+    require_blueprint_guard: bool = False
+    risk_mode: str = "strict"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.max_total_remaining, bool) or not isinstance(self.max_total_remaining, int):
+            raise ValueError("max_total_remaining must be an integer")
+        if not 1 <= self.max_total_remaining <= 16:
+            raise ValueError("max_total_remaining must be in [1, 16]")
+        for name in ("max_allocations", "max_total_nodes", "max_nodes_per_allocation"):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        if (
+            isinstance(self.time_budget_sec, bool)
+            or not isinstance(self.time_budget_sec, (int, float))
+            or not math.isfinite(float(self.time_budget_sec))
+            or float(self.time_budget_sec) <= 0.0
+        ):
+            raise ValueError("time_budget_sec must be a positive finite number")
+        if self.risk_mode not in ("strict", "cvar"):
+            raise ValueError("risk_mode must be 'strict' or 'cvar'")
 
 
 def reward_by_order(order, root_team):
@@ -86,7 +121,15 @@ class FrozenPolicyContinuation:
         self.public_history = tuple(copy.deepcopy(public_history))
 
     def __call__(
-        self, env, root_indices, max_nodes, table, reward_by_order, domain_order
+        self,
+        env,
+        root_indices,
+        max_nodes,
+        table,
+        reward_by_order,
+        domain_order,
+        *,
+        deadline=None,
     ):
         del table, domain_order
         if type(max_nodes) is not int or max_nodes <= 0:
@@ -101,10 +144,22 @@ class FrozenPolicyContinuation:
         root_team = int(env.state.current_pos) % 2
         with preserved_random_state():
             for root in roots:
+                if deadline is not None and time.perf_counter() >= deadline:
+                    return dict(
+                        status="time_budget_exceeded",
+                        nodes=nodes,
+                        policy_decisions=decisions,
+                    )
                 branch = copy.deepcopy(env)
                 history = list(copy.deepcopy(self.public_history))
                 index = root
                 while True:
+                    if deadline is not None and time.perf_counter() >= deadline:
+                        return dict(
+                            status="time_budget_exceeded",
+                            nodes=nodes,
+                            policy_decisions=decisions,
+                        )
                     if nodes >= max_nodes:
                         return dict(
                             status="node_budget_exceeded",
@@ -213,7 +268,21 @@ class EndgameRefiner:
         proposed_indices,
         blueprint_solver,
         blocked_indices=(),
+        *,
+        max_total_remaining: int = 16,
+        max_allocations_override: int | None = None,
+        max_total_nodes: int = 500000,
+        max_nodes_per_allocation: int = 250000,
+        time_budget_sec: float | None = None,
+        require_blueprint_guard: bool = True,
+        risk_mode: str = "strict",
     ):
+        started = time.perf_counter()
+        deadline = (
+            started + float(time_budget_sec)
+            if time_budget_sec is not None
+            else None
+        )
         trace = dict(
             applied=False, selected_index=baseline_index, reason="not_eligible"
         )
@@ -247,7 +316,7 @@ class EndgameRefiner:
             if any(type(c) is not int or c < 0 for c in public_counts):
                 raise ValueError("public counts must be nonnegative integers")
             total = sum(public_counts)
-            if not 0 < total <= 16:
+            if not 0 < total <= max_total_remaining:
                 return baseline_index, trace
             worlds = information.count_hidden_hand_allocations(
                 actor_seat, actor_hand, played_cards, public_counts
@@ -258,8 +327,13 @@ class EndgameRefiner:
         route = (
             "legacy" if total <= 10 else "extended" if total <= 12 else "extended_outer"
         )
-        trace.update(route=route, total_allocations=worlds)
-        if worlds > (10000 if route == "legacy" else 128):
+        alloc_limit = (
+            int(max_allocations_override)
+            if max_allocations_override is not None
+            else (10000 if route == "legacy" else 128)
+        )
+        trace.update(route=route, total_allocations=worlds, allocation_limit=alloc_limit)
+        if worlds > alloc_limit:
             trace["reason"] = "allocation_limit_exceeded"
             return baseline_index, trace
         trace["proposed_indices"] = proposals
@@ -268,7 +342,7 @@ class EndgameRefiner:
         calls = []
 
         def search(indices, solver, budget, table):
-            return exhaustive.exhaustive_determinization_action(
+            kwargs = dict(
                 env=env,
                 benchmark=exact,
                 information_module=information,
@@ -279,19 +353,23 @@ class EndgameRefiner:
                 public_counts=list(public_counts),
                 chosen_index=baseline_index,
                 v3pro_order=[baseline_index, *indices],
-                max_allocations=10000,
-                max_nodes_per_allocation=250000,
+                max_allocations=alloc_limit,
+                max_nodes_per_allocation=max_nodes_per_allocation,
                 max_total_nodes=budget,
                 root_candidate_indices=[baseline_index, *indices],
                 transposition_table=table,
                 root_action_solver=solver,
+                risk_mode=risk_mode,
             )
+            if deadline is not None:
+                kwargs["deadline"] = deadline
+            return exhaustive.exhaustive_determinization_action(**kwargs)
 
         def verify_blueprint(index, rank):
             del rank
-            return search((index,), blueprint_solver, 500000, self.table)
+            return search((index,), blueprint_solver, max_total_nodes, self.table)
 
-        def verify_exact(indices, *, max_total_nodes=500000, table_override=None):
+        def verify_exact(indices, *, max_total_nodes=max_total_nodes, table_override=None):
             return search(
                 indices,
                 exact.solve_root_actions_transactional,
@@ -303,7 +381,7 @@ class EndgameRefiner:
             result = verify_exact(indices)
             calls.append(("initial", result))
             retry = exact_retry_budget(route=route, status=result.status, config=config)
-            if retry is not None:
+            if retry is not None and (deadline is None or time.perf_counter() < deadline):
                 result = verify_exact(indices, max_total_nodes=retry)
                 calls.append(("retry", result))
             return result
@@ -311,6 +389,36 @@ class EndgameRefiner:
         try:
             with preserved_random_state():
                 env.allow_step_back = True
+                if not require_blueprint_guard:
+                    result = verify_exact(proposals, max_total_nodes=max_total_nodes)
+                    trace.update(
+                        mode="pure_exact",
+                        status=result.status,
+                        selection_reason=result.selection_reason,
+                        nodes=result.nodes,
+                        completed_allocations=result.completed_allocations,
+                        elapsed_sec=time.perf_counter() - started,
+                        risk_metrics=result.risk_metrics,
+                        exact_result=asdict(result),
+                    )
+                    if (
+                        result.status == "complete"
+                        and result.selected_index != baseline_index
+                        and result.selected_index in proposals
+                        and result.selected_index not in blocked
+                    ):
+                        trace.update(
+                            applied=True,
+                            selected_index=result.selected_index,
+                            reason="pure_exact_verified",
+                        )
+                        return result.selected_index, trace
+                    trace["reason"] = (
+                        result.status
+                        if result.status != "complete"
+                        else result.selection_reason
+                    )
+                    return baseline_index, trace
                 if route == "legacy":
                     decision = verifier.verify_candidate_pool_blueprint_first(
                         baseline_index=baseline_index,
@@ -385,4 +493,5 @@ class EndgameRefiner:
         finally:
             snapshot.restore(env)
             env.allow_step_back = original_undo
+            trace.setdefault("elapsed_sec", time.perf_counter() - started)
         return baseline_index, trace

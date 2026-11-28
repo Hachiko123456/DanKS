@@ -42,8 +42,20 @@ class ProPolicy:
     but learned endgame proposals are explicitly unavailable.
     """
 
-    def __init__(self, model, *, ranker=None, specialist=None, extended_specialist=None,
-                 device="cpu", enabled=True):
+    def __init__(
+        self,
+        model,
+        *,
+        ranker=None,
+        specialist=None,
+        extended_specialist=None,
+        device="cpu",
+        enabled=True,
+        safe_gate_enabled=True,
+        rules_enabled=True,
+        rules_time_budget_sec=None,
+        pure_exact_config=None,
+    ):
         if DanKS.GENERATION != "v3":
             raise RuntimeError("V3Pro requires the danks-v3 package, not V1/V2")
         self.device = torch.device(device)
@@ -52,6 +64,12 @@ class ProPolicy:
         self.extended_specialist = (None if extended_specialist is None
                                     else extended_specialist.to(self.device).eval())
         self.enabled = bool(enabled)
+        self.safe_gate_enabled = bool(safe_gate_enabled)
+        self.rules_enabled = bool(rules_enabled)
+        self.rules_time_budget_sec = (
+            None if rules_time_budget_sec is None else float(rules_time_budget_sec)
+        )
+        self.pure_exact_config = pure_exact_config
         self.ranker = ranker if ranker is not None else StructuralCandidateRanker(
             max_partitions=8, exact_best_cache_size=0,
             break_profile=BREAK_PENALTY_PROFILES["asset-tier-v2"],
@@ -129,8 +147,11 @@ class ProPolicy:
         if not rows or any(row.action.index not in ids for row in rows):
             raise ValueError("retrieval must retain legal candidate IDs")
         state, candidates, original_mask = featurize_topk(list(hand), ctx, rows)
-        mask, gate = (asset_safe_gate(hand, ctx, rows, original_mask) if enabled else
-                      (original_mask, dict(status="disabled", masked=[])))
+        mask, gate = (
+            asset_safe_gate(hand, ctx, rows, original_mask)
+            if (enabled and self.safe_gate_enabled)
+            else (original_mask, dict(status="disabled", masked=[]))
+        )
         record = dict(state=state, candidates=candidates, mask=mask,
                       history=history_features(events, my_seat=ctx.my_seat),
                       public_history=tuple(events), actor_hand=tuple(hand),
@@ -144,7 +165,7 @@ class ProPolicy:
         final = ppo
         trace = dict(safe_gate=gate, ppo_action=ppo, rules_action=ppo,
                      final_action=ppo, endgame=dict(status="not_requested"))
-        if enabled:
+        if enabled and self.rules_enabled:
             allowed = [row for i, row in enumerate(rows) if mask[i] > 0]
             selected_slot = next(i for i, row in enumerate(allowed) if row.action.index == ppo)
             try:
@@ -152,7 +173,19 @@ class ProPolicy:
                 cost = asset_cost(hand, rows[slot].action, ctx)
                 lower = [a for a in lower if a.index not in gate["masked"] and
                          all(x <= y for x, y in zip(asset_cost(hand, a, ctx), cost))]
-                extra = self.ranker.rank(list(hand), lower, ctx, top_k=None) if lower else ()
+                if lower:
+                    if self.rules_time_budget_sec is not None:
+                        extra = self.ranker.rank(
+                            list(hand),
+                            lower,
+                            ctx,
+                            top_k=None,
+                            time_budget_sec=self.rules_time_budget_sec,
+                        )
+                    else:
+                        extra = self.ranker.rank(list(hand), lower, ctx, top_k=None)
+                else:
+                    extra = ()
                 choice = decide(hand, ctx, allowed, selected_slot, equivalent_rows=extra)
                 if choice.final_action_index not in ids or choice.final_action_index in gate["masked"]:
                     raise ValueError("rule selected an illegal or blocked action")
@@ -201,22 +234,59 @@ class ProPolicy:
         return self.act(policy_cards(observation["hand"]), context, actions,
                         history=events, enhanced=False)[0]
 
-    def refine_endgame(self, env, *, actor_seat, actor_hand, played_cards,
-                       public_counts, record):
+    def _propose_from_main_logits(self, record, *, baseline_index):
+        """Order unblocked Top-K alternatives by frozen main-model logits."""
+        parent = record["experience_logits"]
+        blocked = set(record["trace"]["safe_gate"]["masked"])
+        scored = []
+        for i, index in enumerate(record["ordered_candidate_indices"]):
+            if record["mask"][i] <= 0 or index == baseline_index or index in blocked:
+                continue
+            val = float(parent[i])
+            if np.isfinite(val):
+                scored.append((val, -i, int(index)))
+        return tuple(item[-1] for item in sorted(scored, reverse=True))
+
+    def refine_endgame(
+        self,
+        env,
+        *,
+        actor_seat,
+        actor_hand,
+        played_cards,
+        public_counts,
+        record,
+        time_budget_sec=None,
+    ):
         """Refine a previous ``act`` result using a reconstructed public state.
 
         Counts here are ABSOLUTE seats, unlike Retrieval's relative counts.
         The caller must reconstruct the complete public root and supply all
         played cards. Never provide opponent hands to the policy. Candidate IDs
         are mapped to engine positions only after matching the entire legal set.
-        This API is node-budgeted, not a hard wall-clock deadline service.
+        When ``pure_exact_config`` is explicitly enabled and experts are absent,
+        runs wall-clock-guarded pure exact search up to ``max_total_remaining``.
         """
         baseline = int(record["trace"]["rules_action"])
         total = sum(public_counts)
         expert = self.specialist if total <= 10 else self.extended_specialist
-        if not self.enabled or total > 16 or expert is None:
-            reason = ("disabled" if not self.enabled else "above_threshold"
-                      if total > 16 else "expert_unavailable")
+        pure_exact = self.pure_exact_config
+        use_pure_exact = (
+            expert is None
+            and pure_exact is not None
+            and bool(getattr(pure_exact, "enabled", False))
+        )
+        if not self.enabled:
+            record["trace"]["endgame"] = dict(reason="disabled", applied=False)
+            return baseline
+        if use_pure_exact:
+            if total > int(pure_exact.max_total_remaining):
+                record["trace"]["endgame"] = dict(
+                    reason="above_pure_exact_threshold", applied=False
+                )
+                return baseline
+        elif total > 16 or expert is None:
+            reason = "above_threshold" if total > 16 else "expert_unavailable"
             record["trace"]["endgame"] = dict(reason=reason, applied=False)
             return baseline
         from .endgame.runtime import EndgameRefiner, FrozenPolicyContinuation, public_observation
@@ -243,15 +313,36 @@ class ProPolicy:
                 raise ValueError("record legal actions differ from reconstructed root")
             mapping = {action.index: engine_groups[signature(action)].pop(0) for action in supplied}
             reverse = {position: index for index, position in mapping.items()}
-            proposals = self.propose_endgame(record, total_remaining=total, baseline_index=baseline)
+            if use_pure_exact:
+                proposals = self._propose_from_main_logits(record, baseline_index=baseline)
+            else:
+                proposals = self.propose_endgame(record, total_remaining=total, baseline_index=baseline)
             blocked = {mapping[index] for index in record["trace"]["safe_gate"]["masked"]}
             if self._endgame is None:
                 self._endgame = EndgameRefiner()
+            refine_kwargs = dict(blocked_indices=blocked)
+            if use_pure_exact:
+                budget = (
+                    float(time_budget_sec)
+                    if time_budget_sec is not None
+                    else float(pure_exact.time_budget_sec)
+                )
+                refine_kwargs.update(
+                    max_total_remaining=int(pure_exact.max_total_remaining),
+                    max_allocations_override=int(pure_exact.max_allocations),
+                    max_total_nodes=int(pure_exact.max_total_nodes),
+                    max_nodes_per_allocation=int(pure_exact.max_nodes_per_allocation),
+                    time_budget_sec=budget,
+                    require_blueprint_guard=bool(pure_exact.require_blueprint_guard),
+                    risk_mode=str(pure_exact.risk_mode),
+                )
+            elif time_budget_sec is not None:
+                refine_kwargs["time_budget_sec"] = float(time_budget_sec)
             selected, trace = self._endgame.refine(
                 env, actor_seat, policy_cards(actor_hand), policy_cards(played_cards),
                 list(public_counts), mapping[baseline], tuple(mapping[index] for index in proposals),
                 FrozenPolicyContinuation(self.reference_action, public_history=record["public_history"]),
-                blocked_indices=blocked)
+                **refine_kwargs)
             if selected not in reverse or selected in blocked:
                 raise ValueError("search returned illegal or Safe Gate blocked action")
             final = reverse[selected]
