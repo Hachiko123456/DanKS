@@ -343,6 +343,35 @@ def test_dual_process_align_arm_workers_spawn_cleanly(tmp_path: Path):
     assert Path(reps["gpu1_strong"]["best_checkpoint"]).name == "arm_best.pt"
 
 
+def test_router_historical_eviction_grace_and_fallback(tmp_path: Path):
+    from DanKS.training.kaggle_online_ppo import PolicyInferenceRouter
+
+    tiny = EfficientTeamBeliefTop10Selector(STATE_DIM, CANDIDATE_DIM, hidden_dim=32, candidate_hidden_dim=24)
+    ckpt = tmp_path / "stub.pt"
+    torch.save(build_selector_checkpoint_payload(tiny), ckpt)
+    router = PolicyInferenceRouter(
+        tiny,
+        train_device=torch.device("cpu"),
+        opponent_device=torch.device("cpu"),
+        anchor_path=str(ckpt),
+        max_cached_historical=2,
+    )
+    # Adding 4 snapshots must NOT immediately evict hist_u000001 because grace cap >= max_cached + 8
+    for u in (1, 2, 3, 4):
+        router.ensure_historical_loaded(f"hist_u{u:06d}", str(ckpt))
+    assert "hist_u000001" in router.models
+
+    # Even if an ancient retired tag is requested, infer_batch falls back cleanly instead of KeyError
+    payload = {
+        "state": np.zeros(STATE_DIM, dtype=np.float32),
+        "candidates": np.zeros((TOPK, CANDIDATE_DIM), dtype=np.float32),
+        "mask": np.ones(TOPK, dtype=np.float32),
+        "history": np.zeros((HISTORY_LENGTH, HISTORY_EVENT_DIM), dtype=np.float32),
+    }
+    outs = router.infer_batch("hist_u000999_retired", [payload], deterministic=True)
+    assert len(outs) == 1 and 0 <= outs[0]["slot"] < TOPK
+
+
 def test_real_kscb_extract_shards_smoke_if_dataset_present(tmp_path: Path):
     kscb_path = Path(r"d:\project\DanKS\datasets\guandan_matches.jsonl.gz")
     if not kscb_path.is_file():

@@ -765,9 +765,12 @@ class PolicyInferenceRouter:
             p.requires_grad_(False)
         self.models[tag] = model
         self.devices[tag] = self.opponent_device
-        # Evict oldest historical models beyond cache cap
+        # Keep a generous grace margin (+8 slots, ~144MB) beyond league max_historical so
+        # in-flight worker tables finishing a 3-round segment never hit a KeyError on an
+        # evicted historical opponent tag.
+        evict_cap = max(self.max_cached_historical * 2, self.max_cached_historical + 8)
         hist_tags = sorted(t for t in self.models if t.startswith("hist_"))
-        while len(hist_tags) > self.max_cached_historical:
+        while len(hist_tags) > evict_cap:
             old = hist_tags.pop(0)
             self.models.pop(old, None)
             self.devices.pop(old, None)
@@ -780,8 +783,12 @@ class PolicyInferenceRouter:
         *,
         deterministic: bool = False,
     ) -> list[dict[str, float | int]]:
-        model = self.models[tag]
-        device = self.devices[tag]
+        resolved_tag = tag
+        if resolved_tag not in self.models:
+            # Graceful fallback if a long-running in-flight table references a retired tag.
+            resolved_tag = "anchor_v011" if "anchor_v011" in self.models else "learner"
+        model = self.models[resolved_tag]
+        device = self.devices[resolved_tag]
         was_training = model.training
         if was_training:
             model.eval()
