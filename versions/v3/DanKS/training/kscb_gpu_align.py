@@ -42,7 +42,7 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def evaluate_shards(
     model: torch.nn.Module,
     dataset: KSCBShardDataset,
