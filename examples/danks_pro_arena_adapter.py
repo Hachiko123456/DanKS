@@ -193,6 +193,7 @@ class DanKSProArenaAgent:
         same_type = trace.get("same_type", {})
         safe_gate = trace.get("safe_gate", {})
         self.last_diagnostics = dict(
+            action_id=int(final_id),
             total_sec=float(total_sec),
             act_sec=float(act_sec),
             rank_sec=float(rank_stats.get("elapsed_sec", 0.0)),
@@ -201,6 +202,9 @@ class DanKSProArenaAgent:
             budget_hit=bool(rank_stats.get("budget_hit", False)),
             legal_action_count=len(legal_ids),
             candidate_count=len(record["ordered_candidate_indices"]),
+            candidate_action_ids=[int(i) for i in record["ordered_candidate_indices"]],
+            public_counts=[int(c) for c in inputs["context"].public_counts],
+            history_count=len(inputs["events"]),
             ppo_action=int(trace["ppo_action"]),
             rules_action=int(trace["rules_action"]),
             final_action=int(final_id),
