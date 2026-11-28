@@ -33,6 +33,7 @@ class PPOConfig:
     amp: bool = False
     amp_dtype: torch.dtype = torch.bfloat16
     ref_kl_coef: float = 0.0
+    ref_kl_temperature: float = 1.0
     stop_on_nonfinite: bool = True
 
     def __post_init__(self) -> None:
@@ -44,6 +45,8 @@ class PPOConfig:
                 "team_belief_pos_weights must match every team-belief target "
                 "with finite positive values"
             )
+        if not math.isfinite(float(self.ref_kl_temperature)) or float(self.ref_kl_temperature) <= 0.0:
+            raise ValueError("ref_kl_temperature must be positive and finite")
 
 
 def masked_categorical(logits: torch.Tensor, mask: torch.Tensor) -> torch.distributions.Categorical:
@@ -223,7 +226,9 @@ class Top10PPOAgent:
             valid_f = (mask > 0).to(logits.dtype)
             mask_value = torch.finfo(logits.dtype).min
             pi_log_probs = F.log_softmax(logits.masked_fill(mask <= 0, mask_value), dim=-1)
-            ref_log_probs = F.log_softmax(ref_logits.to(logits.dtype).masked_fill(mask <= 0, mask_value), dim=-1)
+            ref_temp = float(self.config.ref_kl_temperature)
+            ref_scaled = ref_logits.to(logits.dtype) / ref_temp if ref_temp != 1.0 else ref_logits.to(logits.dtype)
+            ref_log_probs = F.log_softmax(ref_scaled.masked_fill(mask <= 0, mask_value), dim=-1)
             pi_probs = pi_log_probs.exp() * valid_f
             kl_terms = torch.where(mask > 0, pi_probs * (pi_log_probs - ref_log_probs), logits.new_zeros(()))
             ref_kl = kl_terms.sum(dim=-1).mean()
@@ -371,6 +376,103 @@ class Top10PPOAgent:
         out["iters"] = float(iters_done)
         out["skipped_nonfinite"] = float(skipped_nonfinite)
         return out
+
+    def update_critic_replay(self, batch: dict[str, torch.Tensor]) -> dict[str, float]:
+        """Single safe gradient step on disjoint critic parameters from replay buffer."""
+        if type(self.optimizer).__module__.startswith("torch_npu.optim"):
+            self.optimizer.zero_grad()
+        else:
+            self.optimizer.zero_grad(set_to_none=True)
+        value_forward = getattr(self.model, "value_forward", None)
+        with torch.autocast(
+            device_type=batch["state"].device.type,
+            dtype=self.config.amp_dtype,
+            enabled=self.config.amp and batch["state"].device.type in ACCELERATOR_TYPES,
+        ):
+            if value_forward is not None:
+                value = value_forward(batch["state"], batch["candidates"], batch["mask"], batch.get("history"))
+            else:
+                _logits, value = self.model(batch["state"], batch["candidates"], batch["mask"], batch.get("history"))
+            value_loss = 0.5 * F.mse_loss(value, batch["returns"])
+            loss = self.config.value_coef * value_loss
+        if self.config.stop_on_nonfinite and not bool(torch.isfinite(loss)):
+            return {"critic_replay_loss": float("nan"), "skipped_nonfinite": 1.0}
+        loss.backward()
+        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+        if self.config.stop_on_nonfinite and not bool(torch.isfinite(grad_norm)):
+            self.optimizer.zero_grad(set_to_none=True)
+            return {"critic_replay_loss": float(value_loss.detach().cpu().item()), "skipped_nonfinite": 1.0}
+        self.optimizer.step()
+        return {"critic_replay_loss": float(value_loss.detach().cpu().item()), "skipped_nonfinite": 0.0}
+
+    def update_kscb_anchor(
+        self,
+        batch: dict[str, torch.Tensor],
+        *,
+        coef: float = 0.08,
+        label_smoothing: float = 0.05,
+        value_coef: float = 0.15,
+    ) -> dict[str, float]:
+        """Masked label-smoothed cross-entropy + value anchor step on KSCB human shards."""
+        if type(self.optimizer).__module__.startswith("torch_npu.optim"):
+            self.optimizer.zero_grad()
+        else:
+            self.optimizer.zero_grad(set_to_none=True)
+        mask = batch["mask"]
+        if not bool((mask.sum(dim=-1) > 0).all()):
+            raise ValueError("KSCB batch contains a row with zero valid candidates")
+        with torch.autocast(
+            device_type=batch["state"].device.type,
+            dtype=self.config.amp_dtype,
+            enabled=self.config.amp and batch["state"].device.type in ACCELERATOR_TYPES,
+        ):
+            logits, value = self.model(batch["state"], batch["candidates"], mask, batch.get("history"))
+            mask_value = torch.finfo(logits.dtype).min
+            masked_logits = logits.masked_fill(mask <= 0, mask_value)
+            log_probs = F.log_softmax(masked_logits, dim=-1)
+            target = batch["action"].long()
+            valid = (mask > 0).to(logits.dtype)
+            valid_counts = valid.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            one_hot = F.one_hot(target, num_classes=logits.shape[-1]).to(logits.dtype)
+            smooth = float(label_smoothing)
+            if smooth > 0.0:
+                target_dist = (1.0 - smooth) * one_hot + smooth * (valid / valid_counts)
+            else:
+                target_dist = one_hot
+            row_nll = -(target_dist * torch.where(mask > 0, log_probs, logits.new_zeros(()))).sum(dim=-1)
+            weights = batch.get("sample_weight")
+            if weights is not None:
+                weights = weights.to(logits.dtype)
+                ce_loss = (row_nll * weights).sum() / weights.sum().clamp_min(1.0e-8)
+            else:
+                ce_loss = row_nll.mean()
+            val_loss = logits.new_zeros(())
+            if "returns" in batch and value_coef > 0.0:
+                val_mask = batch.get("return_mask")
+                sq_err = 0.5 * (value - batch["returns"].to(logits.dtype)).square()
+                if val_mask is not None:
+                    val_mask = val_mask.to(logits.dtype)
+                    val_loss = (sq_err * val_mask).sum() / val_mask.sum().clamp_min(1.0)
+                else:
+                    val_loss = sq_err.mean()
+            loss = float(coef) * (ce_loss + float(value_coef) * val_loss)
+        if self.config.stop_on_nonfinite and not bool(torch.isfinite(loss)):
+            return {"kscb_ce": float("nan"), "kscb_top1": 0.0, "skipped_nonfinite": 1.0}
+        loss.backward()
+        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.max_grad_norm)
+        if self.config.stop_on_nonfinite and not bool(torch.isfinite(grad_norm)):
+            self.optimizer.zero_grad(set_to_none=True)
+            return {"kscb_ce": float(ce_loss.detach().cpu().item()), "kscb_top1": 0.0, "skipped_nonfinite": 1.0}
+        self.optimizer.step()
+        with torch.no_grad():
+            pred = masked_logits.argmax(dim=-1)
+            top1 = (pred == target).float().mean()
+        return {
+            "kscb_ce": float(ce_loss.detach().cpu().item()),
+            "kscb_val_loss": float(val_loss.detach().cpu().item()),
+            "kscb_top1": float(top1.detach().cpu().item()),
+            "skipped_nonfinite": 0.0,
+        }
 
 
 def tensor_batch(data: dict[str, Any], device: torch.device) -> dict[str, torch.Tensor]:

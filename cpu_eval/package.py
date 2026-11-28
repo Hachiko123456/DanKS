@@ -39,6 +39,7 @@ WEIGHT_HASHES = {
     "fabledan": "86570527c988026f74e21e84bf2f50876ede1d38c962d196e444115cf3571310",
     "danzero": "a6f132e50e205709c0efdb1b550d935c5bfc313b21726b0e70e300b6cd7ea1a3",
 }
+KSCB_DATASET_SHA256 = "72377a12553c85c2f3ecdc7fede553ef1382ac5465179606a623bc61f9648cfa"
 ARENA_FILES = (
     "src/guandan_arena/__init__.py", "src/guandan_arena/protocol.py",
     "src/guandan_arena/engine.py", "src/guandan_arena/agents/__init__.py",
@@ -443,30 +444,333 @@ def build_phase1(output, **kwargs):
 
 
 PHASE2_GPU_PROBE_TRAIN_CONFIG = {
-    "num_workers": 3,
-    "tables_per_worker": 8,
-    "infer_batch": 32,
+    "num_workers": 4,
+    "tables_per_worker": 20,
+    "infer_batch": 64,
+    "infer_coalesce_ms": 8.0,
     "retrieval_budget_sec": 1.0,
+    "rollout_fast_budget": True,
+    "max_partitions": 6,
     "tribute_ratio": 0.5,
     "rounds_per_segment": 3,
     "min_update_steps": 4096,
-    "batch_size": 1024,
+    "batch_size": 512,
     "epochs": 2,
     "train_iters": 2,
-    "lr": 1.0e-5,
-    "clip_ratio": 0.08,
+    "lr": 2.5e-5,
+    "clip_ratio": 0.10,
     "target_kl": 0.025,
-    "entropy_coef": 0.015,
+    "entropy_coef": 0.025,
     "team_belief_coef": 0.05,
-    "ref_kl_coef": 0.01,
+    "ref_kl_coef": 0.003,
+    "ref_kl_temperature": 1.5,
     "critic_warmup_updates": 4,
+    "critic_replay_capacity": 32768,
+    "critic_replay_samples": 8192,
+    "critic_replay_epochs": 2,
+    "critic_replay_batch_size": 1024,
+    "min_best_anchor_games": 80,
     "league_add_every": 6,
     "save_every_updates": 3,
     "keep_snapshots": 3,
     "max_updates": 12,
     "max_hours": 1.25,
     "seed": 2026,
+    "use_aligned_init": False,
+    "use_kscb_anchor": False,
+    "kscb_aux_coef": 0.08,
+    "kscb_aux_steps": 4,
+    "kscb_aux_batch_size": 512,
+    "kscb_label_smoothing": 0.05,
+    "auto_resume": False,
 }
+
+PHASE2_GPU_FULL_TRAIN_CONFIG = {
+    **PHASE2_GPU_PROBE_TRAIN_CONFIG,
+    "min_update_steps": 8192,
+    "critic_warmup_updates": 6,
+    "critic_replay_capacity": 65536,
+    "critic_replay_samples": 16384,
+    "critic_replay_epochs": 2,
+    "critic_replay_batch_size": 1024,
+    "league_add_every": 15,
+    "save_every_updates": 8,
+    "keep_snapshots": 4,
+    "max_updates": 1000,
+    "max_hours": 10.5,
+    "use_aligned_init": True,
+    "use_kscb_anchor": True,
+}
+
+KSCB_EXTRACT_CONFIG = {
+    "splits": "train,val",
+    "max_train_decisions": 300000,
+    "max_val_decisions": 25000,
+    "max_test_decisions": 0,
+    "shard_size": 10000,
+    "num_workers": 4,
+    "matches_per_task": 4,
+    "retrieval_budget_sec": 1.0,
+    "max_partitions": 8,
+    "keep_trivial": False,
+    "max_hours": 8.0,
+}
+
+PHASE2_GPU_ALIGN_CONFIG = {
+    "multi_gpu": "auto",
+    "epochs": 6,
+    "batch_size": 2048,
+    "eval_batch_size": 2048,
+    "lr": 3.0e-5,
+    "min_lr_ratio": 0.1,
+    "weight_decay": 1.0e-4,
+    "label_smoothing": 0.05,
+    "ref_kl_coef": 0.02,
+    "ref_kl_temperature": 1.5,
+    "value_coef": 0.20,
+    "bomb_weight": 2.0,
+    "lead_weight": 1.5,
+    "play_weight": 1.25,
+    "non_level2_weight": 1.20,
+    "tribute_weight": 1.20,
+    "seed": 2026,
+}
+
+
+def _collect_danks_training_sources(danks_root):
+    package = next((path for path in (
+        danks_root / "versions/v3/DanKS", danks_root / "DanKS", danks_root,
+    ) if (path / "__init__.py").is_file()), None)
+    if package is None:
+        raise FileNotFoundError("DanKS V3 source package was not found")
+    guandan_package = danks_root / "guandan"
+    if not (guandan_package / "__init__.py").is_file():
+        raise FileNotFoundError("Root guandan engine package was not found")
+    return package, guandan_package
+
+
+def _write_bound_bundle(output, *, files, config, template, dataset_id_prefix, dataset_title_prefix,
+                        dataset_desc, kernel_id_prefix, kernel_title_prefix, code_file, owner,
+                        enable_gpu, extra_dataset_sources=(), extra_kernel_sources=()):
+    _render_template(template, "0" * 64, "0" * 64)
+    output = _no_links(output)
+    dataset, kernel = output / "dataset", output / "kernel"
+    if os.path.lexists(dataset) or os.path.lexists(kernel):
+        raise FileExistsError("Choose a fresh output: dataset/kernel already exists")
+    dataset.mkdir(parents=True)
+    kernel.mkdir()
+    manifest = {"schema": MANIFEST_SCHEMA, "files": {}}
+    archive = dataset / "payload.zip"
+
+    def write_member(zipped, name, source):
+        info = zipfile.ZipInfo(name, (2026, 11, 28, 0, 0, 0))
+        info.create_system = 3
+        info.external_attr = (stat.S_IFREG | 0o644) << 16
+        info.compress_type = zipfile.ZIP_DEFLATED
+        digest = hashlib.sha256()
+        with zipped.open(info, "w") as target:
+            if isinstance(source, bytes):
+                target.write(source)
+                digest.update(source)
+            else:
+                with source.open("rb") as handle:
+                    for block in iter(lambda: handle.read(_BLOCK), b""):
+                        target.write(block)
+                        digest.update(block)
+        return digest.hexdigest()
+
+    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as zipped:
+        for relative, path in sorted(files.items()):
+            manifest["files"][relative] = write_member(zipped, relative, path)
+        manifest["files"]["config.json"] = write_member(zipped, "config.json", _json_bytes(config))
+        manifest_sha = write_member(zipped, "payload_manifest.json", _json_bytes(manifest))
+
+    payload_sha = _sha256_file(archive)
+    suffix = payload_sha[:16]
+    dataset_id = f"{owner}/{dataset_id_prefix}-{suffix}"
+    kernel_id = f"{owner}/{kernel_id_prefix}-{suffix}"
+    dataset_metadata = {
+        "id": dataset_id,
+        "title": f"{dataset_title_prefix} {suffix}",
+        "isPrivate": True,
+        "licenses": [{"name": "other"}],
+        "description": dataset_desc,
+    }
+    ds_sources = [dataset_id] + [s for s in extra_dataset_sources if s and s != dataset_id]
+    k_sources = [s for s in extra_kernel_sources if s]
+    kernel_metadata = {
+        "id": kernel_id,
+        "title": f"{kernel_title_prefix} {suffix}",
+        "code_file": code_file,
+        "language": "python",
+        "kernel_type": "script",
+        "is_private": True,
+        "enable_gpu": bool(enable_gpu),
+        "enable_tpu": False,
+        "enable_internet": True,
+        "dataset_sources": ds_sources,
+        "competition_sources": [],
+        "kernel_sources": k_sources,
+    }
+    (dataset / "dataset-metadata.json").write_bytes(_json_bytes(dataset_metadata))
+    (kernel / "kernel-metadata.json").write_bytes(_json_bytes(kernel_metadata))
+    (kernel / code_file).write_text(
+        _render_template(template, payload_sha, manifest_sha), encoding="utf-8"
+    )
+    return dict(
+        dataset_id=dataset_id,
+        kernel_id=kernel_id,
+        payload_sha256=payload_sha,
+        manifest_sha256=manifest_sha,
+        output=str(output),
+        config=config,
+    )
+
+
+def build_kscb_extract(
+    output,
+    *,
+    owner="hachiko123",
+    danks_root=None,
+    kscb_dataset=None,
+    template=None,
+    extract_config=None,
+):
+    """Build a private Kaggle 0-GPU CPU payload & kernel bundle for KSCB shard extraction."""
+    if not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,49}", owner) is None:
+        raise ValueError("owner must be one Kaggle account name")
+    danks_root = _no_links(danks_root or PROJECT_ROOT).resolve(strict=True)
+    kscb_path = _no_links(kscb_dataset or danks_root / "datasets/guandan_matches.jsonl.gz").resolve(strict=True)
+    template = _no_links(template or PROJECT_ROOT / "kaggle/cpu_kscb_extract.py")
+    package, guandan_package = _collect_danks_training_sources(danks_root)
+    if _sha256_file(kscb_path) != KSCB_DATASET_SHA256:
+        raise ValueError("Pinned KSCB dataset SHA256 mismatch")
+
+    files = {}
+
+    def add(name, path):
+        _relative_name(name)
+        if _private_path(name):
+            raise ValueError(f"Private artifact cannot enter payload: {name}")
+        if name in files or any(_path_key(name) == _path_key(old) for old in files):
+            raise ValueError(f"Duplicate payload source: {name}")
+        path = _no_links(path)
+        if not path.is_file() or not stat.S_ISREG(path.stat().st_mode):
+            raise FileNotFoundError(f"Missing regular payload source: {path}")
+        files[name] = path
+
+    extensions = {".py", ".cpp", ".c", ".cc", ".cxx", ".h", ".hpp"}
+    for relative, path in _walk(package):
+        if Path(relative).suffix in extensions or Path(relative).name == "CMakeLists.txt":
+            add("upstream/danks/DanKS/" + relative, path)
+    if (package.parent / "pyproject.toml").is_file():
+        add("upstream/danks/pyproject.toml", _source(package.parent, "pyproject.toml"))
+    for relative, path in _walk(guandan_package):
+        if Path(relative).suffix == ".py":
+            add("upstream/guandan/guandan/" + relative, path)
+    add("datasets/guandan_matches.jsonl.gz", kscb_path)
+
+    ecfg = dict(KSCB_EXTRACT_CONFIG)
+    if extract_config:
+        ecfg.update(extract_config)
+    config = {
+        "schema": "danks_cpu_kscb_extract_v1",
+        "sources": {"danks": "upstream/danks", "guandan": "upstream/guandan"},
+        "kscb": {"path": "datasets/guandan_matches.jsonl.gz", "sha256": KSCB_DATASET_SHA256},
+        "extract": ecfg,
+    }
+    return _write_bound_bundle(
+        output,
+        files=files,
+        config=config,
+        template=template,
+        dataset_id_prefix="danks-phase2-kscb-extract-payload",
+        dataset_title_prefix="DanKS Phase2 KSCB Extract Payload",
+        dataset_desc="Private 0-GPU KSCB shard extraction sources and pinned human dataset.",
+        kernel_id_prefix="danks-phase2-kscb-extract",
+        kernel_title_prefix="DanKS Phase2 KSCB Extract",
+        code_file="cpu_kscb_extract.py",
+        owner=owner,
+        enable_gpu=False,
+    )
+
+
+def build_phase2_align(
+    output,
+    *,
+    owner="hachiko123",
+    danks_root=None,
+    danks_checkpoint=None,
+    template=None,
+    align_config=None,
+    extra_dataset_sources=(),
+    extra_kernel_sources=(),
+):
+    """Build a private Kaggle T4x2 GPU payload & kernel bundle for Stage 2A KSCB alignment."""
+    if not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,49}", owner) is None:
+        raise ValueError("owner must be one Kaggle account name")
+    danks_root = _no_links(danks_root or PROJECT_ROOT).resolve(strict=True)
+    checkpoint = _no_links(danks_checkpoint or _default_checkpoint()).resolve(strict=True)
+    template = _no_links(template or PROJECT_ROOT / "kaggle/gpu_phase2_align.py")
+    package, guandan_package = _collect_danks_training_sources(danks_root)
+    if _sha256_file(checkpoint) != WEIGHT_HASHES["danks"]:
+        raise ValueError("danks checkpoint SHA256 mismatch")
+
+    files = {}
+
+    def add(name, path):
+        _relative_name(name)
+        if _private_path(name):
+            raise ValueError(f"Private artifact cannot enter payload: {name}")
+        if name in files or any(_path_key(name) == _path_key(old) for old in files):
+            raise ValueError(f"Duplicate payload source: {name}")
+        path = _no_links(path)
+        if not path.is_file() or not stat.S_ISREG(path.stat().st_mode):
+            raise FileNotFoundError(f"Missing regular payload source: {path}")
+        files[name] = path
+
+    for relative, path in _walk(package):
+        if Path(relative).suffix == ".py":
+            add("upstream/danks/DanKS/" + relative, path)
+    for relative, path in _walk(guandan_package):
+        if Path(relative).suffix == ".py":
+            add("upstream/guandan/guandan/" + relative, path)
+    add("weights/top10_selector_v3_online.pt", checkpoint)
+
+    for label, root in (("danks", danks_root), ("danks-train", _weight_license_root(checkpoint))):
+        v3 = root / "versions/v3"
+        roots = [("", root), ("versions/v3/", v3)] if v3.is_dir() and v3 != root else [("", root)]
+        for prefix, directory in roots:
+            entries = ((p.name, p) for p in directory.iterdir()) if not prefix else _walk(directory)
+            for relative, path in entries:
+                if path.is_file() and _license_file(path.name):
+                    add("licenses/" + label + "/" + prefix + relative, path)
+
+    acfg = dict(PHASE2_GPU_ALIGN_CONFIG)
+    if align_config:
+        acfg.update(align_config)
+    config = {
+        "schema": "danks_gpu_phase2_align_v1",
+        "sources": {"danks": "upstream/danks", "guandan": "upstream/guandan"},
+        "weights": {"danks": {"path": "weights/top10_selector_v3_online.pt", "sha256": WEIGHT_HASHES["danks"]}},
+        "align": acfg,
+    }
+    return _write_bound_bundle(
+        output,
+        files=files,
+        config=config,
+        template=template,
+        dataset_id_prefix="danks-phase2-gpu-align-payload",
+        dataset_title_prefix="DanKS Phase2 GPU Align Payload",
+        dataset_desc="Private Stage 2A T4x2 KSCB calibration sources and pinned v0.1.1 checkpoint.",
+        kernel_id_prefix="danks-phase2-gpu-align",
+        kernel_title_prefix="DanKS Phase2 GPU Align",
+        code_file="gpu_phase2_align.py",
+        owner=owner,
+        enable_gpu=True,
+        extra_dataset_sources=extra_dataset_sources,
+        extra_kernel_sources=extra_kernel_sources,
+    )
 
 
 def build_phase2_train(
@@ -477,21 +781,19 @@ def build_phase2_train(
     danks_checkpoint=None,
     template=None,
     train_config=None,
+    mode="full",
+    extra_dataset_sources=(),
+    extra_kernel_sources=(),
 ):
     """Build a private Kaggle T4x2 GPU training/probe payload & kernel bundle."""
+    if mode not in ("probe", "full"):
+        raise ValueError("mode must be 'probe' or 'full'")
     if not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,49}", owner) is None:
         raise ValueError("owner must be one Kaggle account name")
     danks_root = _no_links(danks_root or PROJECT_ROOT).resolve(strict=True)
     checkpoint = _no_links(danks_checkpoint or _default_checkpoint()).resolve(strict=True)
     template = _no_links(template or PROJECT_ROOT / "kaggle/gpu_phase2_train.py")
-    package = next((path for path in (
-        danks_root / "versions/v3/DanKS", danks_root / "DanKS", danks_root,
-    ) if (path / "__init__.py").is_file()), None)
-    if package is None:
-        raise FileNotFoundError("DanKS V3 source package was not found")
-    guandan_package = danks_root / "guandan"
-    if not (guandan_package / "__init__.py").is_file():
-        raise FileNotFoundError("Root guandan engine package was not found")
+    package, guandan_package = _collect_danks_training_sources(danks_root)
     if _sha256_file(checkpoint) != WEIGHT_HASHES["danks"]:
         raise ValueError("danks checkpoint SHA256 mismatch")
 
@@ -528,7 +830,7 @@ def build_phase2_train(
                 if path.is_file() and _license_file(path.name):
                     add("licenses/" + label + "/" + prefix + relative, path)
 
-    tcfg = dict(PHASE2_GPU_PROBE_TRAIN_CONFIG)
+    tcfg = dict(PHASE2_GPU_FULL_TRAIN_CONFIG if mode == "full" else PHASE2_GPU_PROBE_TRAIN_CONFIG)
     if train_config:
         tcfg.update(train_config)
     config = {
@@ -537,61 +839,22 @@ def build_phase2_train(
         "weights": {"danks": {"path": "weights/top10_selector_v3_online.pt", "sha256": WEIGHT_HASHES["danks"]}},
         "train": tcfg,
     }
-
-    _render_template(template, "0" * 64, "0" * 64)
-    output = _no_links(output)
-    dataset, kernel = output / "dataset", output / "kernel"
-    if os.path.lexists(dataset) or os.path.lexists(kernel):
-        raise FileExistsError("Choose a fresh output: dataset/kernel already exists")
-    dataset.mkdir(parents=True)
-    kernel.mkdir()
-    manifest = {"schema": MANIFEST_SCHEMA, "files": {}}
-    archive = dataset / "payload.zip"
-
-    def write_member(zipped, name, source):
-        info = zipfile.ZipInfo(name, (2026, 11, 28, 0, 0, 0))
-        info.create_system = 3
-        info.external_attr = (stat.S_IFREG | 0o644) << 16
-        info.compress_type = zipfile.ZIP_DEFLATED
-        digest = hashlib.sha256()
-        with zipped.open(info, "w") as target:
-            if isinstance(source, bytes):
-                target.write(source)
-                digest.update(source)
-            else:
-                with source.open("rb") as handle:
-                    for block in iter(lambda: handle.read(_BLOCK), b""):
-                        target.write(block)
-                        digest.update(block)
-        return digest.hexdigest()
-
-    with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_DEFLATED) as zipped:
-        for relative, path in sorted(files.items()):
-            manifest["files"][relative] = write_member(zipped, relative, path)
-        manifest["files"]["config.json"] = write_member(zipped, "config.json", _json_bytes(config))
-        manifest_sha = write_member(zipped, "payload_manifest.json", _json_bytes(manifest))
-
-    payload_sha = _sha256_file(archive)
-    suffix = payload_sha[:16]
-    dataset_id = f"{owner}/danks-phase2-gpu-train-payload-{suffix}"
-    kernel_id = f"{owner}/danks-phase2-gpu-probe-{suffix}"
-    dataset_metadata = {
-        "id": dataset_id, "title": f"DanKS Phase2 GPU Train Payload {suffix}",
-        "isPrivate": True, "licenses": [{"name": "other"}],
-        "description": "Private Phase 2 incremental PPO training sources and pinned v0.1.1 init checkpoint.",
-    }
-    kernel_metadata = {
-        "id": kernel_id, "title": f"DanKS Phase2 GPU Probe {suffix}",
-        "code_file": "gpu_phase2_train.py", "language": "python", "kernel_type": "script",
-        "is_private": True, "enable_gpu": True, "enable_tpu": False, "enable_internet": True,
-        "dataset_sources": [dataset_id], "competition_sources": [], "kernel_sources": [],
-    }
-    (dataset / "dataset-metadata.json").write_bytes(_json_bytes(dataset_metadata))
-    (kernel / "kernel-metadata.json").write_bytes(_json_bytes(kernel_metadata))
-    (kernel / "gpu_phase2_train.py").write_text(
-        _render_template(template, payload_sha, manifest_sha), encoding="utf-8")
-    return dict(dataset_id=dataset_id, kernel_id=kernel_id, payload_sha256=payload_sha,
-                manifest_sha256=manifest_sha, output=str(output), config=config)
+    return _write_bound_bundle(
+        output,
+        files=files,
+        config=config,
+        template=template,
+        dataset_id_prefix="danks-phase2-gpu-train-payload",
+        dataset_title_prefix="DanKS Phase2 GPU Train Payload",
+        dataset_desc="Private Phase 2 Dual-GPU PPO training sources and pinned v0.1.1 anchor checkpoint.",
+        kernel_id_prefix="danks-phase2-gpu-train" if mode == "full" else "danks-phase2-gpu-probe",
+        kernel_title_prefix="DanKS Phase2 GPU Train" if mode == "full" else "DanKS Phase2 GPU Probe",
+        code_file="gpu_phase2_train.py",
+        owner=owner,
+        enable_gpu=True,
+        extra_dataset_sources=extra_dataset_sources,
+        extra_kernel_sources=extra_kernel_sources,
+    )
 
 
 def _unique_object(pairs):
@@ -703,20 +966,57 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output")
     parser.add_argument("--owner", default="hachiko123")
-    parser.add_argument("--profile", choices=("round_robin", "phase1", "phase2_train"), default="round_robin")
+    parser.add_argument(
+        "--profile",
+        choices=("round_robin", "phase1", "kscb_extract", "phase2_align", "phase2_train"),
+        default="round_robin",
+    )
+    parser.add_argument("--mode", choices=("probe", "full"), default="full")
+    parser.add_argument("--kscb-dataset", default=None)
+    parser.add_argument("--extra-dataset-source", action="append", default=[])
+    parser.add_argument("--extra-kernel-source", action="append", default=[])
     for name in ("danks-root", "arena-root", "rlcard-root", "fabledan-root", "danks-checkpoint", "template"):
         parser.add_argument("--" + name)
     args = vars(parser.parse_args())
-    if args["profile"] == "phase2_train":
+    profile = args["profile"]
+    if profile == "kscb_extract":
+        out = build_kscb_extract(
+            args["output"],
+            owner=args["owner"],
+            danks_root=args["danks_root"],
+            kscb_dataset=args["kscb_dataset"],
+            template=args["template"],
+        )
+    elif profile == "phase2_align":
+        out = build_phase2_align(
+            args["output"],
+            owner=args["owner"],
+            danks_root=args["danks_root"],
+            danks_checkpoint=args["danks_checkpoint"],
+            template=args["template"],
+            extra_dataset_sources=args["extra_dataset_source"],
+            extra_kernel_sources=args["extra_kernel_source"],
+        )
+    elif profile == "phase2_train":
         out = build_phase2_train(
             args["output"],
             owner=args["owner"],
             danks_root=args["danks_root"],
             danks_checkpoint=args["danks_checkpoint"],
             template=args["template"],
+            mode=args["mode"],
+            extra_dataset_sources=args["extra_dataset_source"],
+            extra_kernel_sources=args["extra_kernel_source"],
         )
     else:
-        out = build(**args)
+        build_args = {
+            k: args[k]
+            for k in (
+                "output", "owner", "profile", "danks_root", "arena_root",
+                "rlcard_root", "fabledan_root", "danks_checkpoint", "template",
+            )
+        }
+        out = build(**build_args)
     print(json.dumps(out, ensure_ascii=False, sort_keys=True, indent=2))
 
 

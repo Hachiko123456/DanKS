@@ -213,10 +213,44 @@ print(json.dumps(info))
     write(WORK / "gpu_preflight.json", preflight_info)
     note("gpu_preflight_passed", **preflight_info)
 
-    # 3. Launch incremental PPO training (supports optional attached resume dataset).
+    # 3. Launch incremental PPO training (supports optional attached KSCB shards, Stage 2A aligned init, & resume).
     train_cfg = config["train"]
     train_out = WORK / "training"
     resume_src = os.environ.get("DANKS_PHASE2_RESUME", "").strip()
+
+    # Auto-discover optional Stage 2A aligned checkpoint (init) & KSCB shards under /kaggle/input
+    init_ckpt = ckpt
+    if train_cfg.get("use_aligned_init", False) and not resume_src:
+        aligned_hits = sorted(p for p in input_root.rglob("best_aligned.pt") if p.is_file())
+        if aligned_hits:
+            init_ckpt = aligned_hits[0]
+            note("aligned_init_discovered", init_checkpoint=str(init_ckpt))
+
+    kscb_shard_dir = ""
+    if train_cfg.get("use_kscb_anchor", False):
+        for mpath in sorted(input_root.rglob("shards_manifest.json")):
+            if not mpath.is_file():
+                continue
+            try:
+                if json.loads(mpath.read_text(encoding="utf-8")).get("schema") == "danks_kscb_shards_v1":
+                    kscb_shard_dir = str(mpath.parent)
+                    note("kscb_shards_discovered", shard_dir=kscb_shard_dir)
+                    break
+            except Exception:
+                continue
+
+    if not resume_src and train_cfg.get("auto_resume", False):
+        for lpath in sorted(input_root.rglob("latest.json")):
+            if not lpath.is_file():
+                continue
+            try:
+                if json.loads(lpath.read_text(encoding="utf-8")).get("schema") == "danks_phase2_snapshot_pointer_v1":
+                    resume_src = str(lpath.parent)
+                    note("resume_dir_discovered", resume_dir=resume_src)
+                    break
+            except Exception:
+                continue
+
     args = [
         sys.executable, "-m", "DanKS.training.kaggle_online_ppo",
         "--anchor-checkpoint", str(ckpt),
@@ -226,7 +260,9 @@ print(json.dumps(info))
         "--num-workers", str(train_cfg["num_workers"]),
         "--tables-per-worker", str(train_cfg["tables_per_worker"]),
         "--infer-batch", str(train_cfg["infer_batch"]),
+        "--infer-coalesce-ms", str(train_cfg.get("infer_coalesce_ms", 8.0)),
         "--retrieval-budget-sec", str(train_cfg["retrieval_budget_sec"]),
+        "--max-partitions", str(train_cfg.get("max_partitions", 6)),
         "--tribute-ratio", str(train_cfg["tribute_ratio"]),
         "--rounds-per-segment", str(train_cfg["rounds_per_segment"]),
         "--min-update-steps", str(train_cfg["min_update_steps"]),
@@ -239,7 +275,13 @@ print(json.dumps(info))
         "--entropy-coef", str(train_cfg["entropy_coef"]),
         "--team-belief-coef", str(train_cfg["team_belief_coef"]),
         "--ref-kl-coef", str(train_cfg["ref_kl_coef"]),
+        "--ref-kl-temperature", str(train_cfg.get("ref_kl_temperature", 1.5)),
         "--critic-warmup-updates", str(train_cfg["critic_warmup_updates"]),
+        "--critic-replay-capacity", str(train_cfg.get("critic_replay_capacity", 65536)),
+        "--critic-replay-samples", str(train_cfg.get("critic_replay_samples", 16384)),
+        "--critic-replay-epochs", str(train_cfg.get("critic_replay_epochs", 2)),
+        "--critic-replay-batch-size", str(train_cfg.get("critic_replay_batch_size", 1024)),
+        "--min-best-anchor-games", str(train_cfg.get("min_best_anchor_games", 80)),
         "--league-add-every", str(train_cfg["league_add_every"]),
         "--save-every-updates", str(train_cfg["save_every_updates"]),
         "--keep-snapshots", str(train_cfg["keep_snapshots"]),
@@ -247,6 +289,16 @@ print(json.dumps(info))
         "--max-hours", str(train_cfg["max_hours"]),
         "--seed", str(train_cfg["seed"]),
     ]
+    if train_cfg.get("rollout_fast_budget", False):
+        args.append("--rollout-fast-budget")
+    if kscb_shard_dir:
+        args.extend([
+            "--kscb-shard-dir", kscb_shard_dir,
+            "--kscb-aux-coef", str(train_cfg.get("kscb_aux_coef", 0.08)),
+            "--kscb-aux-steps", str(train_cfg.get("kscb_aux_steps", 4)),
+            "--kscb-aux-batch-size", str(train_cfg.get("kscb_aux_batch_size", 512)),
+            "--kscb-label-smoothing", str(train_cfg.get("kscb_label_smoothing", 0.05)),
+        ])
     if resume_src:
         res_path = Path(resume_src).resolve(strict=True)
         if not res_path.is_relative_to(input_root.resolve()):
@@ -254,7 +306,7 @@ print(json.dumps(info))
         shutil.copytree(res_path, train_out, symlinks=False)
         args.extend(["--resume-dir", str(train_out), "--allow-lr-override"])
     else:
-        args.extend(["--init-checkpoint", str(ckpt)])
+        args.extend(["--init-checkpoint", str(init_ckpt)])
 
     command(args, env=env, cwd=root, log_name="train.log")
     summary = json.loads((train_out / "session_summary.json").read_text(encoding="utf-8"))

@@ -11,7 +11,7 @@ Combines:
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 import json
 import math
@@ -21,6 +21,7 @@ from pathlib import Path
 from queue import Empty
 import random
 import signal
+import threading
 import time
 from typing import Any
 
@@ -103,17 +104,22 @@ class LeaguePool:
         self,
         *,
         anchor_path: str | None = None,
+        base_dir: str | Path | None = None,
         self_play_prob: float = 0.40,
         anchor_prob: float = 0.25,
         historical_prob: float = 0.25,
         retrieval_prob: float = 0.10,
         max_historical: int = 12,
+        anchor_window_size: int = 120,
     ) -> None:
+        self.base_dir = Path(base_dir).resolve() if base_dir is not None else None
         self.self_play_prob = float(self_play_prob)
         self.anchor_prob = float(anchor_prob)
         self.historical_prob = float(historical_prob)
         self.retrieval_prob = float(retrieval_prob)
         self.max_historical = int(max_historical)
+        self.anchor_window_size = max(1, int(anchor_window_size))
+        self.recent_anchor_grades: deque[float] = deque(maxlen=self.anchor_window_size)
         self.entries: dict[str, LeagueEntry] = {
             "self_play": LeagueEntry(tag="self_play", kind="self_play"),
             "retrieval_top1": LeagueEntry(tag="retrieval_top1", kind="retrieval_top1"),
@@ -123,6 +129,42 @@ class LeaguePool:
                 tag="anchor_v011", kind="anchor", checkpoint_path=str(anchor_path)
             )
         self.historical_order: list[str] = []
+
+    def _serialize_checkpoint_path(self, path_str: str | None) -> str | None:
+        if not path_str:
+            return None
+        if self.base_dir is not None:
+            try:
+                resolved = Path(path_str).resolve()
+                if resolved.is_relative_to(self.base_dir):
+                    return resolved.relative_to(self.base_dir).as_posix()
+            except Exception:
+                pass
+        return path_str
+
+    @staticmethod
+    def _resolve_historical_path(
+        raw_path: str | None,
+        update: int,
+        base_dir: Path | None,
+    ) -> Path | None:
+        candidates: list[Path] = []
+        if raw_path:
+            p = Path(raw_path)
+            if base_dir is not None and not p.is_absolute():
+                candidates.append(base_dir / p)
+            if p.is_file():
+                return p.resolve()
+        if base_dir is not None and update > 0:
+            snap_rel = Path("snapshots") / f"u{int(update):06d}" / "model.pt"
+            candidates.append(base_dir / snap_rel)
+            # Also support resume_dir pointing directly to a snapshots/uXXXXXX directory.
+            if base_dir.parent.name == "snapshots":
+                candidates.append(base_dir.parent.parent / snap_rel)
+        for cand in candidates:
+            if cand.is_file():
+                return cand.resolve()
+        return None
 
     def add_historical(self, update: int, checkpoint_path: str | Path) -> str:
         tag = f"hist_u{int(update):06d}"
@@ -182,7 +224,14 @@ class LeaguePool:
             hist_weights.append(max(0.1, (1.0 - wr) ** 1.5))
         return rng.choices(self.historical_order, weights=hist_weights, k=1)[0]
 
-    def record_outcome(self, tag: str, *, learner_won: bool, learner_grade: float) -> None:
+    def record_outcome(
+        self,
+        tag: str,
+        *,
+        learner_won: bool,
+        learner_grade: float,
+        is_post_warmup: bool = True,
+    ) -> None:
         entry = self.entries.get(tag)
         if entry is None:
             return
@@ -190,6 +239,14 @@ class LeaguePool:
         if learner_won:
             entry.learner_wins += 1
         entry.learner_grade_sum += float(learner_grade)
+        if tag == "anchor_v011" and is_post_warmup:
+            self.recent_anchor_grades.append(float(learner_grade))
+
+    def recent_anchor_stats(self) -> tuple[int, float | None]:
+        n = len(self.recent_anchor_grades)
+        if n == 0:
+            return 0, None
+        return n, sum(self.recent_anchor_grades) / n
 
     def summary(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -200,9 +257,20 @@ class LeaguePool:
                     "win_rate": round(entry.learner_win_rate, 4) if entry.games else None,
                     "mean_grade": round(entry.learner_grade_sum / entry.games, 4) if entry.games else None,
                 }
+        win_n, win_mean = self.recent_anchor_stats()
+        out["anchor_recent_window"] = {
+            "games": win_n,
+            "mean_grade": round(win_mean, 4) if win_mean is not None else None,
+        }
         return out
 
     def to_dict(self) -> dict[str, Any]:
+        serialized_entries: dict[str, Any] = {}
+        for tag, entry in self.entries.items():
+            row = entry.to_dict()
+            if entry.kind == "historical":
+                row["checkpoint_path"] = self._serialize_checkpoint_path(entry.checkpoint_path)
+            serialized_entries[tag] = row
         return {
             "probs": {
                 "self_play": self.self_play_prob,
@@ -211,17 +279,27 @@ class LeaguePool:
                 "retrieval": self.retrieval_prob,
             },
             "max_historical": self.max_historical,
+            "anchor_window_size": self.anchor_window_size,
+            "recent_anchor_grades": list(self.recent_anchor_grades),
             "historical_order": list(self.historical_order),
-            "entries": {tag: entry.to_dict() for tag, entry in self.entries.items()},
+            "entries": serialized_entries,
         }
 
-    def restore_from_dict(self, data: dict[str, Any]) -> None:
+    def restore_from_dict(
+        self,
+        data: dict[str, Any],
+        *,
+        base_dir: str | Path | None = None,
+    ) -> None:
+        root = Path(base_dir).resolve() if base_dir is not None else self.base_dir
         entries_raw = data.get("entries") or {}
         restored_hist: list[str] = []
         for tag, row in entries_raw.items():
             entry = LeagueEntry.from_dict(row)
             if entry.kind == "historical":
-                if entry.checkpoint_path and Path(entry.checkpoint_path).is_file():
+                resolved = self._resolve_historical_path(entry.checkpoint_path, entry.update, root)
+                if resolved is not None:
+                    entry.checkpoint_path = str(resolved)
                     self.entries[tag] = entry
                     restored_hist.append(tag)
             elif tag in self.entries:
@@ -233,6 +311,11 @@ class LeaguePool:
             if t not in order:
                 order.append(t)
         self.historical_order = order[-self.max_historical :]
+        saved_window = data.get("recent_anchor_grades") or []
+        self.recent_anchor_grades = deque(
+            (float(g) for g in saved_window[-self.anchor_window_size :]),
+            maxlen=self.anchor_window_size,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -286,8 +369,18 @@ class _TableSlot:
     pending_features: dict[str, Any] | None = None
 
 
-def _make_worker_ranker(budget_sec: float | None, max_partitions: int) -> StructuralCandidateRanker:
-    budget = RetrievalBudget.realtime(time_budget_sec=budget_sec) if budget_sec is not None else None
+def _make_worker_ranker(
+    budget_sec: float | None,
+    max_partitions: int,
+    *,
+    fast_budget: bool = False,
+) -> StructuralCandidateRanker:
+    if budget_sec is None:
+        budget = None
+    elif fast_budget:
+        budget = RetrievalBudget.rollout_fast(time_budget_sec=budget_sec)
+    else:
+        budget = RetrievalBudget.realtime(time_budget_sec=budget_sec)
     return StructuralCandidateRanker(
         max_partitions=max_partitions,
         break_profile=BREAK_PENALTY_PROFILES["default"],
@@ -438,7 +531,11 @@ def _worker_process_main(
     seed = int(cfg["seed"]) + 1009 * (worker_id + 1)
     rng = random.Random(seed)
     np.random.seed(seed % (2**32 - 1))
-    ranker = _make_worker_ranker(cfg["retrieval_budget_sec"], cfg["max_partitions"])
+    ranker = _make_worker_ranker(
+        cfg["retrieval_budget_sec"],
+        cfg["max_partitions"],
+        fast_budget=bool(cfg.get("rollout_fast_budget", False)),
+    )
     tribute_ratio = float(cfg["tribute_ratio"])
     levels = tuple(cfg["levels"])
     rounds_per_seg = int(cfg["rounds_per_segment"])
@@ -533,8 +630,72 @@ def _worker_process_main(
 # ---------------------------------------------------------------------------
 
 
+class CriticReplayBuffer:
+    """Sliding CPU-RAM replay buffer for PPG-style disjoint critic auxiliary training."""
+
+    _KEYS = ("state", "candidates", "mask", "history", "returns")
+
+    def __init__(self, capacity: int = 65536) -> None:
+        self.capacity = max(0, int(capacity))
+        self._chunks: deque[dict[str, np.ndarray]] = deque()
+        self._total_rows = 0
+
+    def __len__(self) -> int:
+        return self._total_rows
+
+    def add(self, cpu_batch: dict[str, np.ndarray]) -> None:
+        if self.capacity <= 0:
+            return
+        n = int(cpu_batch["state"].shape[0])
+        if n <= 0:
+            return
+        chunk = {k: np.ascontiguousarray(cpu_batch[k], dtype=np.float32) for k in self._KEYS}
+        if n > self.capacity:
+            chunk = {k: v[-self.capacity :] for k, v in chunk.items()}
+            n = self.capacity
+        self._chunks.append(chunk)
+        self._total_rows += n
+        while self._total_rows > self.capacity and len(self._chunks) > 1:
+            oldest = self._chunks.popleft()
+            self._total_rows -= int(oldest["state"].shape[0])
+
+    def sample_minibatches(
+        self,
+        *,
+        max_samples: int,
+        batch_size: int,
+        seed: int,
+    ) -> list[dict[str, np.ndarray]]:
+        if self._total_rows == 0 or max_samples <= 0 or batch_size <= 0:
+            return []
+        merged = {
+            k: np.concatenate([c[k] for c in self._chunks], axis=0)
+            for k in self._KEYS
+        }
+        total = int(merged["state"].shape[0])
+        rng = np.random.default_rng(seed)
+        take = min(total, int(max_samples))
+        if take < total:
+            indices = rng.choice(total, size=take, replace=False)
+        else:
+            indices = rng.permutation(total)
+        batches: list[dict[str, np.ndarray]] = []
+        for start in range(0, take, batch_size):
+            idx = indices[start : start + batch_size]
+            if idx.size < 2:
+                continue
+            batches.append({k: v[idx] for k, v in merged.items()})
+        return batches
+
+
 class PolicyInferenceRouter:
-    """Routes batched forward passes for learner, anchor, and historical snapshots."""
+    """Routes batched forward passes for learner, anchor, and historical snapshots.
+
+    When ``train_device != opponent_device`` (e.g. Kaggle ``cuda:0`` + ``cuda:1``),
+    this router keeps a dedicated eval copy of the learner on ``opponent_device``
+    so 100% of rollout inference and reference-logit computation runs on GPU1
+    without ever blocking GPU0 training or background Critic Replay updates.
+    """
 
     def __init__(
         self,
@@ -551,10 +712,27 @@ class PolicyInferenceRouter:
         self.models: dict[str, torch.nn.Module] = {}
         self.devices: dict[str, torch.device] = {}
 
-        # Keep an inference reference to the learner on train_device (synced after each update)
         self.learner_model = learner_model
-        self.models["learner"] = learner_model
-        self.devices["learner"] = train_device
+        self.separate_learner_infer = train_device != opponent_device
+        if self.separate_learner_infer:
+            raw = _eager_module(learner_model)
+            cfg = _model_config(raw)
+            infer_copy = EfficientTeamBeliefTop10Selector(
+                STATE_DIM,
+                CANDIDATE_DIM,
+                hidden_dim=cfg["hidden_dim"],
+                candidate_hidden_dim=cfg["candidate_hidden_dim"],
+            ).to(opponent_device).eval()
+            for p in infer_copy.parameters():
+                p.requires_grad_(False)
+            self.learner_infer: torch.nn.Module | None = infer_copy
+            self.models["learner"] = infer_copy
+            self.devices["learner"] = opponent_device
+            self.sync_learner_weights(learner_model)
+        else:
+            self.learner_infer = None
+            self.models["learner"] = learner_model
+            self.devices["learner"] = train_device
 
         if anchor_path:
             payload = torch.load(anchor_path, map_location="cpu", weights_only=True)
@@ -563,6 +741,20 @@ class PolicyInferenceRouter:
                 p.requires_grad_(False)
             self.models["anchor_v011"] = anchor
             self.devices["anchor_v011"] = opponent_device
+
+    @torch.no_grad()
+    def sync_learner_weights(self, learner_model: torch.nn.Module | None = None) -> None:
+        """Fast GPU0 -> GPU1 parameter sync (~3ms for 18MB) after each PPO update."""
+        if not self.separate_learner_infer or self.learner_infer is None:
+            return
+        src = _eager_module(learner_model if learner_model is not None else self.learner_model)
+        dst = self.learner_infer
+        for dst_p, src_p in zip(dst.parameters(), src.parameters()):
+            dst_p.data.copy_(src_p.data, non_blocking=True)
+        for dst_b, src_b in zip(dst.buffers(), src.buffers()):
+            dst_b.data.copy_(src_b.data, non_blocking=True)
+        if self.opponent_device.type == "cuda":
+            torch.cuda.synchronize(self.opponent_device)
 
     def ensure_historical_loaded(self, tag: str, checkpoint_path: str) -> None:
         if tag in self.models:
@@ -621,7 +813,7 @@ class PolicyInferenceRouter:
         mask_np: np.ndarray,
         history_np: np.ndarray,
         *,
-        batch_size: int = 1024,
+        batch_size: int = 2048,
     ) -> np.ndarray | None:
         anchor = self.models.get("anchor_v011")
         if anchor is None:
@@ -690,6 +882,8 @@ def _resolve_device_pair(train_arg: str, opp_arg: str) -> tuple[torch.device, to
 def run_training(args: argparse.Namespace) -> dict[str, Any]:
     started_wall = time.monotonic()
     deadline_wall = started_wall + float(args.max_hours) * 3600.0
+    # Prevent coordinator PyTorch CPU thread pool from contending with rollout workers on 4-vCPU Kaggle VMs.
+    torch.set_num_threads(1)
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
     snap_mgr = SnapshotManager(output_dir, keep_last=args.keep_snapshots)
@@ -712,11 +906,13 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     )
     league = LeaguePool(
         anchor_path=anchor_path,
+        base_dir=output_dir,
         self_play_prob=args.self_play_prob,
         anchor_prob=args.anchor_prob,
         historical_prob=args.historical_prob,
         retrieval_prob=args.retrieval_prob,
         max_historical=args.league_max_snapshots,
+        anchor_window_size=max(args.min_best_anchor_games, 120),
     )
 
     if args.resume_dir:
@@ -731,12 +927,16 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         model = restored["model"]
         optimizer = restored["optimizer"]
         session_state = restored["session_state"]
-        league.restore_from_dict(restored["league_state"])
+        league.restore_from_dict(restored["league_state"], base_dir=Path(args.resume_dir))
         global_update = int(session_state.get("global_update", 0))
         total_steps = int(session_state.get("total_steps", 0))
         total_rounds = int(session_state.get("total_rounds", 0))
         best_anchor_grade = float(session_state.get("best_anchor_grade", -1e9))
-        print(f"[phase2-ppo] resumed from {restored['snapshot_dir']} at global_update={global_update}", flush=True)
+        print(
+            f"[phase2-ppo] resumed from {restored['snapshot_dir']} at global_update={global_update} "
+            f"(restored_hist={len(league.historical_order)})",
+            flush=True,
+        )
     else:
         if args.init_checkpoint:
             payload = torch.load(args.init_checkpoint, map_location="cpu", weights_only=True)
@@ -761,6 +961,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         dual_clip=args.dual_clip if args.dual_clip > 0 else None,
         amp=False,  # FP32 baseline on T4
         ref_kl_coef=args.ref_kl_coef,
+        ref_kl_temperature=args.ref_kl_temperature,
         stop_on_nonfinite=True,
     )
     agent = Top10PPOAgent(model, optimizer, ppo_cfg)
@@ -775,6 +976,81 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         entry = league.entries[tag]
         if entry.checkpoint_path:
             router.ensure_historical_loaded(tag, entry.checkpoint_path)
+
+    critic_replay = CriticReplayBuffer(capacity=args.critic_replay_capacity)
+    kscb_dataset = None
+    if args.kscb_shard_dir:
+        from DanKS.training.kscb_shards import KSCBShardDataset
+
+        kscb_dataset = KSCBShardDataset.from_dir(args.kscb_shard_dir, split="train")
+        print(f"[phase2-ppo] loaded KSCB anchor shards: {len(kscb_dataset)} decisions from {args.kscb_shard_dir}", flush=True)
+
+    bg_critic_state: dict[str, Any] = {"thread": None, "error": None, "stats": {}}
+
+    def _run_critic_replay_sync(seed_val: int) -> dict[str, float]:
+        if args.critic_replay_epochs <= 0 or len(critic_replay) < max(2, args.batch_size):
+            return {}
+        t_cr0 = time.perf_counter()
+        losses: list[float] = []
+        skipped = 0.0
+        steps_done = 0
+        model.train()
+        for ep in range(args.critic_replay_epochs):
+            mbs = critic_replay.sample_minibatches(
+                max_samples=args.critic_replay_samples,
+                batch_size=args.critic_replay_batch_size,
+                seed=seed_val + ep * 37,
+            )
+            for mb in mbs:
+                tb = {
+                    k: torch.as_tensor(v, dtype=torch.float32, device=train_dev)
+                    for k, v in mb.items()
+                }
+                res = agent.update_critic_replay(tb)
+                if math.isfinite(res.get("critic_replay_loss", float("nan"))):
+                    losses.append(res["critic_replay_loss"])
+                skipped += res.get("skipped_nonfinite", 0.0)
+                steps_done += 1
+        if train_dev.type == "cuda":
+            torch.cuda.synchronize(train_dev)
+        return {
+            "critic_replay_loss": round(sum(losses) / len(losses), 6) if losses else 0.0,
+            "critic_replay_steps": float(steps_done),
+            "critic_replay_sec": round(time.perf_counter() - t_cr0, 3),
+            "critic_replay_skipped": float(skipped),
+            "critic_replay_buf_size": float(len(critic_replay)),
+        }
+
+    def _join_bg_critic() -> dict[str, float]:
+        th = bg_critic_state["thread"]
+        if th is not None:
+            th.join()
+            bg_critic_state["thread"] = None
+        err = bg_critic_state["error"]
+        if err is not None:
+            bg_critic_state["error"] = None
+            raise err
+        return dict(bg_critic_state["stats"])
+
+    def _launch_critic_replay(seed_val: int) -> dict[str, float]:
+        if args.critic_replay_epochs <= 0 or len(critic_replay) < max(2, args.batch_size):
+            return {}
+        if router.separate_learner_infer:
+            # Dual-GPU concurrent execution: GPU0 runs Critic Replay while GPU1 serves CPU workers!
+            bg_critic_state["error"] = None
+            bg_critic_state["stats"] = {}
+
+            def _target() -> None:
+                try:
+                    bg_critic_state["stats"] = _run_critic_replay_sync(seed_val)
+                except BaseException as exc:
+                    bg_critic_state["error"] = exc
+
+            th = threading.Thread(target=_target, name="gpu0-critic-replay", daemon=True)
+            bg_critic_state["thread"] = th
+            th.start()
+            return {}
+        return _run_critic_replay_sync(seed_val)
 
     stop_requested = {"flag": False}
     prev_handlers = {}
@@ -793,6 +1069,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "seed": args.seed + global_update * 17,
         "tables_per_worker": args.tables_per_worker,
         "retrieval_budget_sec": args.retrieval_budget_sec,
+        "rollout_fast_budget": bool(args.rollout_fast_budget),
         "max_partitions": args.max_partitions,
         "tribute_ratio": args.tribute_ratio,
         "levels": list(levels),
@@ -828,7 +1105,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             p.start()
             procs.append(p)
     else:
-        sync_ranker = _make_worker_ranker(args.retrieval_budget_sec, args.max_partitions)
+        sync_ranker = _make_worker_ranker(
+            args.retrieval_budget_sec,
+            args.max_partitions,
+            fast_budget=bool(args.rollout_fast_budget),
+        )
         for tid in range(args.tables_per_worker):
             opp = league.sample_opponent(rng)
             l_team = rng.randrange(2)
@@ -843,7 +1124,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             )
             sync_slots.append(_TableSlot(tid, env, env.reset_segment(), l_team, opp))
 
-    def _collect_rollout(min_steps: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    coalesce_sec = max(0.0, float(args.infer_coalesce_ms) / 1000.0)
+
+    def _collect_rollout(min_steps: int, *, is_post_warmup: bool) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         collected: list[dict[str, Any]] = []
         rounds_here = 0
         level_counts: Counter[str] = Counter()
@@ -852,6 +1135,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         belief_sec_sum = 0.0
         infer_sec_sum = 0.0
         infer_calls = 0
+        infer_items = 0
         step_total_worker = 0
         t_start = time.perf_counter()
 
@@ -892,6 +1176,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                                 meta["opponent_tag"],
                                 learner_won=meta["learner_won"],
                                 learner_grade=meta["learner_grade"],
+                                is_post_warmup=is_post_warmup,
                             )
                             if rows:
                                 collected.extend(rows)
@@ -903,6 +1188,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     outs = router.infer_batch(tag, [p for _, p in pairs], deterministic=(tag != "learner"))
                     infer_sec_sum += time.perf_counter() - ti0
                     infer_calls += 1
+                    infer_items += len(pairs)
                     for (slot, _), out in zip(pairs, outs):
                         rows, meta = _finish_step_on_slot(
                             slot, int(out["slot"]), float(out["logp"]), float(out["value"]),
@@ -916,6 +1202,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                                 meta["opponent_tag"],
                                 learner_won=meta["learner_won"],
                                 learner_grade=meta["learner_grade"],
+                                is_post_warmup=is_post_warmup,
                             )
                             if rows:
                                 collected.extend(rows)
@@ -938,6 +1225,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                         meta["opponent_tag"],
                         learner_won=meta["learner_won"],
                         learner_grade=meta["learner_grade"],
+                        is_post_warmup=is_post_warmup,
                     )
                     if rows:
                         collected.extend(rows)
@@ -946,7 +1234,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
                 # Coalesce pending inference / lineup requests
                 infer_by_tag: dict[str, list[tuple[int, int, dict[str, Any]]]] = {}
-                coalesce_end = time.perf_counter() + 0.004
+                coalesce_end = time.perf_counter() + coalesce_sec
                 pulled = 0
                 while pulled < args.infer_batch:
                     timeout = max(0.0, coalesce_end - time.perf_counter()) if pulled > 0 else 0.05
@@ -970,6 +1258,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     outs = router.infer_batch(tag, [p for _, _, p in batch_items], deterministic=(tag != "learner"))
                     infer_sec_sum += time.perf_counter() - ti0
                     infer_calls += 1
+                    infer_items += len(batch_items)
                     for (wid, tid, _), out in zip(batch_items, outs):
                         resp_qs[wid].put(("action", tid, out))
 
@@ -987,6 +1276,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             "belief_sec_sum": round(belief_sec_sum, 3),
             "infer_sec_sum": round(infer_sec_sum, 4),
             "infer_calls": infer_calls,
+            "infer_items": infer_items,
+            "avg_infer_batch": round(infer_items / max(1, infer_calls), 2),
             "levels": dict(sorted(level_counts.items())),
             "tribute": dict(tribute_counts),
         }
@@ -996,13 +1287,20 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     updates_this_session = 0
     last_snapshot_dir: Path | None = None
     last_metrics: dict[str, Any] = {}
+    last_critic_replay_stats: dict[str, float] = {}
 
     try:
         while updates_this_session < args.max_updates and not stop_requested["flag"] and time.monotonic() < deadline_wall:
-            rows, collect_stats = _collect_rollout(args.min_update_steps)
+            is_post_warmup_next = global_update >= args.critic_warmup_updates
+            rows, collect_stats = _collect_rollout(args.min_update_steps, is_post_warmup=is_post_warmup_next)
             if len(rows) < args.min_update_steps:
                 # Hit soft deadline or stop signal mid-collection -> exit cleanly and save!
                 break
+
+            # Ensure any background GPU0 Critic Replay from the previous update is cleanly finished.
+            bg_stats = _join_bg_critic()
+            if bg_stats:
+                last_critic_replay_stats = bg_stats
 
             t_upd0 = time.perf_counter()
             cpu_batch = _stack_rollout(rows)
@@ -1045,9 +1343,51 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     kl_stopped = True
                     break
 
+            # Optional AlphaStar-style KSCB human supervised anchor steps on GPU0 (post-warmup).
+            kscb_stats: dict[str, float] = {}
+            if not value_only and kscb_dataset is not None and args.kscb_aux_coef > 0.0 and args.kscb_aux_steps > 0:
+                k_ces: list[float] = []
+                k_top1s: list[float] = []
+                k_vls: list[float] = []
+                k_skips = 0.0
+                for ks in range(args.kscb_aux_steps):
+                    k_batch_np = kscb_dataset.sample_batch(
+                        args.kscb_aux_batch_size, seed=args.seed + global_update * 97 + ks
+                    )
+                    k_batch_t = {
+                        "state": torch.as_tensor(k_batch_np["state"], dtype=torch.float32, device=train_dev),
+                        "candidates": torch.as_tensor(k_batch_np["candidates"], dtype=torch.float32, device=train_dev),
+                        "mask": torch.as_tensor(k_batch_np["mask"], dtype=torch.float32, device=train_dev),
+                        "history": torch.as_tensor(k_batch_np["history"], dtype=torch.float32, device=train_dev),
+                        "action": torch.as_tensor(k_batch_np["action"], dtype=torch.long, device=train_dev),
+                        "sample_weight": torch.as_tensor(k_batch_np["sample_weight"], dtype=torch.float32, device=train_dev),
+                        "returns": torch.as_tensor(k_batch_np["returns"], dtype=torch.float32, device=train_dev),
+                        "return_mask": torch.as_tensor(k_batch_np["return_mask"], dtype=torch.float32, device=train_dev),
+                    }
+                    k_res = agent.update_kscb_anchor(
+                        k_batch_t,
+                        coef=args.kscb_aux_coef,
+                        label_smoothing=args.kscb_label_smoothing,
+                    )
+                    if math.isfinite(k_res.get("kscb_ce", float("nan"))):
+                        k_ces.append(k_res["kscb_ce"])
+                    k_top1s.append(k_res.get("kscb_top1", 0.0))
+                    k_vls.append(k_res.get("kscb_val_loss", 0.0))
+                    k_skips += k_res.get("skipped_nonfinite", 0.0)
+                kscb_stats = {
+                    "kscb_ce": round(sum(k_ces) / len(k_ces), 5) if k_ces else 0.0,
+                    "kscb_top1": round(sum(k_top1s) / len(k_top1s), 4) if k_top1s else 0.0,
+                    "kscb_val_loss": round(sum(k_vls) / len(k_vls), 5) if k_vls else 0.0,
+                    "kscb_skipped": k_skips,
+                }
+
             if train_dev.type == "cuda":
                 torch.cuda.synchronize(train_dev)
+            # Push freshly updated weights GPU0 -> GPU1 immediately so next rollout is strict on-policy!
+            router.sync_learner_weights(model)
             update_sec = time.perf_counter() - t_upd0
+
+            critic_replay.add(cpu_batch)
 
             global_update += 1
             updates_this_session += 1
@@ -1062,19 +1402,32 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     vals = [d[k] for d in epoch_infos if k in d]
                     if vals:
                         avg_info[k] = round(sum(vals) / len(vals), 6)
+            if kscb_stats:
+                avg_info.update(kscb_stats)
+            if last_critic_replay_stats:
+                avg_info.update(last_critic_replay_stats)
 
             peak_vram_mb = (
                 round(torch.cuda.max_memory_allocated(train_dev) / (1024 * 1024), 1)
                 if train_dev.type == "cuda"
                 else 0.0
             )
-            anchor_entry = league.entries.get("anchor_v011")
+            opp_vram_mb = (
+                round(torch.cuda.max_memory_allocated(opp_dev) / (1024 * 1024), 1)
+                if opp_dev.type == "cuda" and opp_dev != train_dev
+                else 0.0
+            )
+            # Only mark best.json AFTER critic warmup AND with sufficient post-warmup anchor games!
             mark_best = False
-            if anchor_entry is not None and anchor_entry.games >= 20:
-                mean_g = anchor_entry.learner_grade_sum / anchor_entry.games
-                if mean_g > best_anchor_grade:
-                    best_anchor_grade = mean_g
-                    mark_best = True
+            win_n, win_mean = league.recent_anchor_stats()
+            if (
+                not value_only
+                and win_mean is not None
+                and win_n >= args.min_best_anchor_games
+                and win_mean > best_anchor_grade
+            ):
+                best_anchor_grade = win_mean
+                mark_best = True
 
             record = {
                 "global_update": global_update,
@@ -1087,6 +1440,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 "update_sec": round(update_sec, 3),
                 "steps_per_sec": round(n_rows / max(1e-6, collect_stats["collect_sec"] + update_sec), 1),
                 "peak_vram_mb": peak_vram_mb,
+                "opp_peak_vram_mb": opp_vram_mb,
+                "dual_gpu_async": bool(router.separate_learner_infer),
                 "elapsed_hours": round((time.monotonic() - started_wall) / 3600.0, 4),
                 "train": avg_info,
                 "collect": collect_stats,
@@ -1097,10 +1452,11 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 mf.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
             print(
                 f"[phase2-ppo] upd={global_update} phase={record['phase']} steps={n_rows} "
-                f"sps={record['steps_per_sec']} ev={record['explained_variance']} "
-                f"vf={avg_info.get('value_loss', 0):.4f} pg={avg_info.get('policy_loss', 0):.4f} "
-                f"kl={avg_info.get('kl', 0):.5f} ref_kl={avg_info.get('ref_kl', 0):.5f} "
-                f"ent={avg_info.get('entropy', 0):.3f} vram={peak_vram_mb}MB",
+                f"sps={record['steps_per_sec']} bs={collect_stats['avg_infer_batch']} "
+                f"ev={record['explained_variance']} vf={avg_info.get('value_loss', 0):.4f} "
+                f"pg={avg_info.get('policy_loss', 0):.4f} kl={avg_info.get('kl', 0):.5f} "
+                f"ref_kl={avg_info.get('ref_kl', 0):.5f} ent={avg_info.get('entropy', 0):.3f} "
+                f"vram={peak_vram_mb}/{opp_vram_mb}MB",
                 flush=True,
             )
 
@@ -1133,6 +1489,17 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                     tag = league.add_historical(global_update, last_snapshot_dir / "model.pt")
                     router.ensure_historical_loaded(tag, str(last_snapshot_dir / "model.pt"))
 
+            # Launch PPG-style disjoint Critic Replay on GPU0 (overlaps concurrently with GPU1 rollout!).
+            if updates_this_session < args.max_updates and not stop_requested["flag"] and time.monotonic() < deadline_wall:
+                sync_cr_stats = _launch_critic_replay(args.seed + global_update * 53)
+                if sync_cr_stats:
+                    last_critic_replay_stats = sync_cr_stats
+
+        # Ensure any in-flight GPU0 Critic Replay completes cleanly before final snapshot.
+        final_bg = _join_bg_critic()
+        if final_bg:
+            last_critic_replay_stats = final_bg
+
         # Always persist final snapshot if any update ran since last save
         if updates_this_session > 0 and (
             last_snapshot_dir is None or last_snapshot_dir.name != f"u{global_update:06d}"
@@ -1155,6 +1522,10 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                 protected_updates=league.protected_updates(),
             )
     finally:
+        try:
+            _join_bg_critic()
+        except Exception:
+            pass
         for sig, handler in prev_handlers.items():
             signal.signal(sig, handler)
         if mp_stop_event is not None:
@@ -1178,6 +1549,7 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         "train_device": str(train_dev),
         "train_device_name": device_name(train_dev),
         "opponent_device": str(opp_dev),
+        "dual_gpu_async": bool(router.separate_learner_infer),
         "last_snapshot": str(last_snapshot_dir) if last_snapshot_dir else None,
         "stopped_early": bool(stop_requested["flag"] or time.monotonic() >= deadline_wall),
         "elapsed_sec": round(time.monotonic() - started_wall, 2),
@@ -1198,11 +1570,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--output", required=True, help="Output directory for snapshots and metrics.jsonl.")
     p.add_argument("--train-device", default="auto")
     p.add_argument("--opponent-device", default="auto")
-    p.add_argument("--num-workers", type=int, default=3)
-    p.add_argument("--tables-per-worker", type=int, default=8)
-    p.add_argument("--infer-batch", type=int, default=32)
+    p.add_argument("--num-workers", type=int, default=4)
+    p.add_argument("--tables-per-worker", type=int, default=20)
+    p.add_argument("--infer-batch", type=int, default=64)
+    p.add_argument("--infer-coalesce-ms", type=float, default=8.0)
     p.add_argument("--retrieval-budget-sec", type=float, default=1.0)
-    p.add_argument("--max-partitions", type=int, default=8)
+    p.add_argument("--rollout-fast-budget", action="store_true", help="Use RetrievalBudget.rollout_fast during RL sampling.")
+    p.add_argument("--max-partitions", type=int, default=6)
     p.add_argument("--levels", default="".join(ALL_LEVELS))
     p.add_argument("--tribute-ratio", type=float, default=0.5)
     p.add_argument("--rounds-per-segment", type=int, default=3)
@@ -1211,19 +1585,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--gamma", type=float, default=0.99)
     p.add_argument("--lam", type=float, default=0.95)
     p.add_argument("--min-update-steps", type=int, default=8192)
-    p.add_argument("--batch-size", type=int, default=1024)
+    p.add_argument("--batch-size", type=int, default=512)
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--train-iters", type=int, default=2)
-    p.add_argument("--lr", type=float, default=1.0e-5)
+    p.add_argument("--lr", type=float, default=2.5e-5)
     p.add_argument("--weight-decay", type=float, default=1.0e-5)
-    p.add_argument("--clip-ratio", type=float, default=0.08)
+    p.add_argument("--clip-ratio", type=float, default=0.10)
     p.add_argument("--dual-clip", type=float, default=3.0)
     p.add_argument("--target-kl", type=float, default=0.025)
-    p.add_argument("--entropy-coef", type=float, default=0.015)
+    p.add_argument("--entropy-coef", type=float, default=0.025)
     p.add_argument("--value-coef", type=float, default=0.5)
     p.add_argument("--team-belief-coef", type=float, default=0.05)
-    p.add_argument("--ref-kl-coef", type=float, default=0.01)
-    p.add_argument("--critic-warmup-updates", type=int, default=15)
+    p.add_argument("--ref-kl-coef", type=float, default=0.003)
+    p.add_argument("--ref-kl-temperature", type=float, default=1.5)
+    p.add_argument("--critic-warmup-updates", type=int, default=6)
+    p.add_argument("--critic-replay-capacity", type=int, default=65536)
+    p.add_argument("--critic-replay-samples", type=int, default=16384)
+    p.add_argument("--critic-replay-epochs", type=int, default=2)
+    p.add_argument("--critic-replay-batch-size", type=int, default=1024)
+    p.add_argument("--kscb-shard-dir", default="", help="Optional pre-extracted KSCB .npz shard directory for human anchoring.")
+    p.add_argument("--kscb-aux-coef", type=float, default=0.08)
+    p.add_argument("--kscb-aux-steps", type=int, default=4)
+    p.add_argument("--kscb-aux-batch-size", type=int, default=512)
+    p.add_argument("--kscb-label-smoothing", type=float, default=0.05)
+    p.add_argument("--min-best-anchor-games", type=int, default=80)
     p.add_argument("--disable-tactical-resampling", action="store_true")
     p.add_argument("--self-play-prob", type=float, default=0.40)
     p.add_argument("--anchor-prob", type=float, default=0.25)

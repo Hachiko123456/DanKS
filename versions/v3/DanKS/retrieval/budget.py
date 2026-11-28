@@ -150,6 +150,23 @@ class RetrievalBudget:
         return cls(time_budget_sec=float(time_budget_sec), **overrides)
 
     @classmethod
+    def rollout_fast(cls, time_budget_sec: float = 1.0, **overrides) -> "RetrievalBudget":
+        """Faster preset for high-throughput RL rollout (>97% Top-10 overlap with realtime)."""
+        defaults = dict(
+            time_budget_sec=float(time_budget_sec),
+            action_limit=120,
+            prefilter_beam_width=24,
+            normal_beam_width=32,
+            normal_beam_width_python=28,
+            small_batch_beam_width=48,
+            small_batch_after_hand_limit=24,
+            degraded_beam_width=16,
+            degraded_max_partitions=3,
+        )
+        defaults.update(overrides)
+        return cls(**defaults)
+
+    @classmethod
     def from_env(cls) -> "RetrievalBudget | None":
         time_budget = _env_float("DANKS_RETRIEVAL_TIME_BUDGET_SEC", None)
         explicit_intent = _env_bool("DANKS_INTENT_PREFILTER", False)

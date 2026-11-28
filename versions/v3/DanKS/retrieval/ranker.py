@@ -1140,8 +1140,10 @@ class StructuralCandidateRanker:
             tuple[str, ...], list[Partition] | NativePartitionCovers
         ],
         scorer: PartitionScorer,
+        *,
+        force_enabled: bool = False,
     ) -> dict[tuple[tuple[str, ...], str], tuple[Partition, float, dict[str, float]]]:
-        enabled = os.environ.get("DANKS_NATIVE_SELECTED_PARTITION_BATCH", "0").strip().lower() in {
+        enabled = force_enabled or os.environ.get("DANKS_NATIVE_SELECTED_PARTITION_BATCH", "0").strip().lower() in {
             "1", "true", "yes", "on",
         }
         if (
@@ -2621,6 +2623,22 @@ class StructuralCandidateRanker:
         best_by_after_and_kind: dict[tuple[tuple[str, ...], str], tuple[Partition, float, dict[str, float]]] = {
             (hand_key, before_primary_kind): (before_partition, _before_score, _before_parts),
         }
+        if native_avail and budget.enable_native_accelerators:
+            needed_best_keys = [
+                best_key
+                for best_key in dict.fromkeys(action_after_primary.values())
+                if best_key not in best_by_after_and_kind
+                and best_key[0] in partitions_by_after_hand
+            ]
+            if needed_best_keys:
+                best_by_after_and_kind.update(
+                    self._batch_best_selected_partitions(
+                        needed_best_keys,
+                        partitions_by_after_hand,
+                        shared_scorer,
+                        force_enabled=True,
+                    )
+                )
         tempo_features_by_best_key = {}
         scored: list[ScoredAction] = []
         residual_fallback_count = 0
