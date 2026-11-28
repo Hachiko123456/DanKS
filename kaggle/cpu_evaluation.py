@@ -137,6 +137,8 @@ def main():
     config=json.loads((root/"config.json").read_text(encoding="utf-8"))
     if config.get("schema")=="danks_cpu_phase1_v1":
         RESULTS_ARCHIVE_NAME="danks-phase1-cpu-evaluation-results.zip"
+    elif config.get("schema")=="danks_cpu_phase2_eval_v1":
+        RESULTS_ARCHIVE_NAME="danks-phase2-cpu-evaluation-results.zip"
     env=dict(os.environ,PYTHONHASHSEED="0",PYTHONDONTWRITEBYTECODE="1",PYTHONUTF8="1",
              CUDA_VISIBLE_DEVICES="",OMP_NUM_THREADS="1",MKL_NUM_THREADS="1",OPENBLAS_NUM_THREADS="1",
              NUMEXPR_NUM_THREADS="1",VECLIB_MAXIMUM_THREADS="1",BLIS_NUM_THREADS="1")
@@ -186,9 +188,37 @@ def main():
     if resume:args.append("--resume")
     command(args,env=env,cwd=root,log_name="evaluation.log")
     result=json.loads((output/"summary.json").read_text(encoding="utf-8"))
+    tribute_delivery=None
+    tribute_cfg=config.get("tribute_eval")
+    if config.get("schema")=="danks_cpu_phase2_eval_v1" and isinstance(tribute_cfg,dict):
+        rem_tribute=10.25-(time.monotonic()-started)/3600
+        if rem_tribute>0.25:
+            t_hours=min(rem_tribute,float(tribute_cfg.get("max_hours",2.5)))
+            t_out=WORK/"tribute_eval"
+            try:
+                command([sys.executable,"-m","cpu_eval.tribute_eval","--root",str(root),
+                         "--output",str(t_out),"--backend","native","--workers",str(best["workers"]),
+                         "--num-seeds",str(int(tribute_cfg.get("num_seeds",8))),
+                         "--rounds-per-segment",str(int(tribute_cfg.get("rounds_per_segment",3))),
+                         "--max-hours",str(t_hours)],env=env,cwd=root,log_name="tribute_eval.log")
+                if (t_out/"tribute_eval.json").is_file():
+                    t_sum=json.loads((t_out/"tribute_eval.json").read_text(encoding="utf-8"))
+                    tribute_delivery=dict(
+                        status="complete" if t_sum.get("complete") else "partial",
+                        completed_segments=t_sum.get("completed_segments"),
+                        planned_segments=t_sum.get("planned_segments"),
+                        overall_win_rate=t_sum.get("overall",{}).get("p2_win_rate"),
+                        overall_mean_grade=t_sum.get("overall",{}).get("p2_mean_grade"),
+                        any_tribute_win_rate=t_sum.get("any_tribute",{}).get("p2_win_rate"),
+                        any_tribute_mean_grade=t_sum.get("any_tribute",{}).get("p2_mean_grade"),
+                    )
+            except Exception as exc:
+                note("tribute_eval_error",error=str(exc))
+                tribute_delivery=dict(status="error",error=str(exc))
     write(WORK/"delivery.json",dict(status="complete" if result["complete"] else "partial",
                gpu=False,tpu=False,verified_games=result["verified_games"],planned_games=result["planned_games"],
-               payload_sha256=PAYLOAD_SHA256,selected_workers=best["workers"],seconds=time.monotonic()-started))
+               payload_sha256=PAYLOAD_SHA256,selected_workers=best["workers"],seconds=time.monotonic()-started,
+               tribute_eval=tribute_delivery))
     note("evaluation_saved",verified_games=result["verified_games"],planned_games=result["planned_games"],complete=result["complete"])
 
 
@@ -201,7 +231,7 @@ if __name__=="__main__":
         if "WORK" in globals() and WORK.exists():
             archive=WORK.parent/globals().get("RESULTS_ARCHIVE_NAME","danks-cpu-evaluation-results.zip")
             with zipfile.ZipFile(archive,"w",zipfile.ZIP_DEFLATED,compresslevel=1) as zipped:
-                for folder in ("evaluation","preflight"):
+                for folder in ("evaluation","preflight","tribute_eval"):
                     for path in (WORK/folder).rglob("*"):
                         if path.is_file():zipped.write(path,str(path.relative_to(WORK)))
                 for path in WORK.iterdir():

@@ -6,7 +6,7 @@ import random
 from .common import canonical_hash
 
 
-MODELS = {"danks", "danks_pro", "fabledan", "danzero"}
+MODELS = {"danks", "danks_pro", "danks_p2", "fabledan", "danzero"}
 
 
 def build_plan(config):

@@ -23,8 +23,9 @@ import sys
 import time
 import traceback
 
-from .common import (PHASE1_SCHEMA, WEIGHT_HASHES, canonical_hash, configure_cpu, configure_imports,
-                     load_json, resolve_config, save_json, sha256_file, within)
+from .common import (PHASE1_SCHEMA, PHASE2_EVAL_SCHEMA, PRO_SCHEMAS, WEIGHT_HASHES, canonical_hash,
+                     configure_cpu, configure_imports, load_json, resolve_config, save_json, sha256_file,
+                     within)
 
 
 SCHEMA = "danks_cpu_preflight_v1"
@@ -99,8 +100,14 @@ def _weights(config):
         actual = sha256_file(entry["path"])
         result[name] = dict(sha256=actual, expected_sha256=expected,
                             passed=actual == expected == entry["sha256"])
+    if "danks_p2" in config["weights"]:
+        entry = config["weights"]["danks_p2"]
+        expected = entry["sha256"]
+        actual = sha256_file(entry["path"])
+        result["danks_p2"] = dict(sha256=actual, expected_sha256=expected,
+                                  passed=isinstance(expected, str) and len(expected) == 64 and actual == expected)
     if not all(item["passed"] for item in result.values()):
-        raise ValueError("Three-model checkpoint identity mismatch")
+        raise ValueError("Model checkpoint identity mismatch")
     return result
 
 
@@ -242,7 +249,7 @@ def _endgame_le10_fixture(max_total_remaining=10):
     raise RuntimeError(f"Could not construct a deterministic <= {target} card endgame fixture")
 
 
-def _phase1_snapshot(fixture, config):
+def _phase1_snapshot(fixture, config, *, model_name="danks_pro", weight_key="danks"):
     from DanKS.retrieval.budget import RetrievalBudget
     from DanKSPro import PureExactConfig
     from danks_pro_arena_adapter import DanKSProArenaAgent
@@ -259,10 +266,11 @@ def _phase1_snapshot(fixture, config):
         time_budget_sec=float(pro_cfg["pure_exact_time_budget_sec"]),
         risk_mode=str(pro_cfg["pure_exact_risk_mode"]),
     )
+    weight_entry = config["weights"][weight_key]
     agent = DanKSProArenaAgent(
-        config["weights"]["danks"]["path"],
+        weight_entry["path"],
         obs.seat,
-        expected_sha256=config["weights"]["danks"]["sha256"],
+        expected_sha256=weight_entry["sha256"],
         max_partitions=config.get("max_partitions", 8),
         budget=budget,
         break_profile=str(pro_cfg["break_profile"]),
@@ -272,7 +280,7 @@ def _phase1_snapshot(fixture, config):
         pure_exact_config=pure_exact,
         pro_enabled=True,
     )
-    agent.reset(AgentContext(obs.seat, "danks_pro", fixture["case"]["seed"], obs.level,
+    agent.reset(AgentContext(obs.seat, model_name, fixture["case"]["seed"], obs.level,
                              fixture["case"]["pair_id"], 0))
     started = time.perf_counter()
     selected = agent.act(obs)
@@ -282,16 +290,17 @@ def _phase1_snapshot(fixture, config):
         action_id=selected,
         inference_version=agent.inference_version,
     ), allow_nan=False))
-    worker._check_diagnostics(dict(model="danks_pro", action_id=selected, diagnostics=diagnostics), obs)
+    worker._check_diagnostics(dict(model=model_name, action_id=selected, diagnostics=diagnostics), obs)
     if diagnostics.get("endgame_reason") == "public_table_error" or diagnostics.get("endgame_status") == "verification_error":
-        raise RuntimeError(f"Phase 1 endgame verification error on {fixture['name']}: {diagnostics}")
+        raise RuntimeError(f"Phase 1 endgame verification error ({model_name}) on {fixture['name']}: {diagnostics}")
     if (fixture["name"] == "phase1_endgame_le10" and pure_exact.enabled
             and pure_exact.max_total_remaining > 0
             and (diagnostics.get("endgame_status") != "complete" or diagnostics.get("endgame_nodes", 0) <= 0)):
-        raise RuntimeError(f"Phase 1 endgame fixture did not complete exact minimax search: {diagnostics}")
+        raise RuntimeError(f"Phase 1 endgame fixture did not complete exact minimax search ({model_name}): {diagnostics}")
     data = _observation_data(obs)
     return dict(
         name=fixture["name"],
+        model=model_name,
         observation_sha256=canonical_hash(data),
         selected=int(selected),
         seconds=float(elapsed),
@@ -484,7 +493,7 @@ def _run_probe(root, output, backend, fixtures_path):
         for fixture in fixtures:
             fixture["observation"] = _observation_data(_observe_fixture(fixture))
         payload = dict(schema=SCHEMA, fixtures=fixtures)
-        if config.get("schema") == PHASE1_SCHEMA:
+        if config.get("schema") in PRO_SCHEMAS:
             pro_cfg = config["danks_pro"]
             phase1_extra = []
             if pro_cfg["pure_exact_enabled"] and pro_cfg["pure_exact_max_total_remaining"] > 0:
@@ -504,11 +513,17 @@ def _run_probe(root, output, backend, fixtures_path):
     if backend == "native" and (errors or any(not count for count in calls.values())):
         raise RuntimeError(f"Native kernels were unused or failed: calls={calls}, errors={errors}")
     phase1_report_fields = {}
-    if config.get("schema") == PHASE1_SCHEMA:
+    if config.get("schema") in PRO_SCHEMAS:
         before_calls = {name: Counter(audit.calls) for name, audit in audits.items()}
         before_errors = {name: len(audit.errors) for name, audit in audits.items()}
         phase1_fixtures = list(fixtures) + list(loaded_fixtures.get("phase1_fixtures", ()))
         phase1_rows = [_phase1_snapshot(fixture, config) for fixture in phase1_fixtures]
+        phase2_rows = []
+        if config.get("schema") == PHASE2_EVAL_SCHEMA:
+            phase2_rows = [
+                _phase1_snapshot(fixture, config, model_name="danks_p2", weight_key="danks_p2")
+                for fixture in phase1_fixtures
+            ]
         phase1_calls = {
             name: {fn: cnt for fn, cnt in (audit.calls - before_calls[name]).items() if cnt > 0}
             for name, audit in audits.items()
@@ -529,6 +544,8 @@ def _run_probe(root, output, backend, fixtures_path):
             phase1_native_calls=phase1_calls,
             phase1_native_errors=phase1_errors,
         )
+        if phase2_rows:
+            phase1_report_fields["phase2_candidate_snapshots"] = phase2_rows
     import numpy as np
     import torch
     report = dict(schema=SCHEMA, passed=True, backend=backend, pid=os.getpid(),
@@ -609,12 +626,17 @@ def run_preflight(root, output, build_native=True, require_native=True):
         report["python_passed"] = True
         report["fixtures_sha256"] = python_report["fixtures_sha256"]
         report["coverage"] = python_report["coverage"]
-        is_phase1 = config.get("schema") == PHASE1_SCHEMA
+        is_phase1 = config.get("schema") in PRO_SCHEMAS
+        is_phase2 = config.get("schema") == PHASE2_EVAL_SCHEMA
         if is_phase1:
             if python_report.get("phase1_passed") is not True or not python_report.get("phase1_pro_snapshots"):
                 raise ValueError("Phase 1 Python DanKSPro preflight evidence missing")
+            if is_phase2 and not python_report.get("phase2_candidate_snapshots"):
+                raise ValueError("Phase 2 Python candidate preflight evidence missing")
             report["phase1_python_passed"] = True
             report["phase1_pro_count"] = len(python_report["phase1_pro_snapshots"])
+            if is_phase2:
+                report["phase2_candidate_count"] = len(python_report["phase2_candidate_snapshots"])
         if report.get("native_unavailable_reason"):
             if is_phase1:
                 report["phase1_passed"] = True
@@ -635,6 +657,7 @@ def run_preflight(root, output, build_native=True, require_native=True):
                 p1_calls = native_report.get("phase1_native_calls", {})
                 if (native_report.get("phase1_passed") is not True
                         or not native_report.get("phase1_pro_snapshots")
+                        or (is_phase2 and not native_report.get("phase2_candidate_snapshots"))
                         or set(p1_calls) != {"danks_cover", "danks_actor_core"}
                         or any(not calls for calls in p1_calls.values())
                         or native_report.get("phase1_native_errors")):

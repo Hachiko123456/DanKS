@@ -25,7 +25,8 @@ _RUN_IDENTITY = None
 _AGENTS = {}
 _DANZERO_NETWORK = None
 _WEIGHT_MODELS = frozenset({"danks", "fabledan", "danzero"})
-_MODELS = frozenset({"danks", "danks_pro", "fabledan", "danzero"})
+_PRO_MODELS = frozenset({"danks_pro", "danks_p2"})
+_MODELS = frozenset({"danks", "danks_pro", "danks_p2", "fabledan", "danzero"})
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z")
 
@@ -84,12 +85,15 @@ def initialize(root, config, backend, run_identity):
     for key in ("max_steps", "max_partitions"):
         if type(config.get(key)) is not int or config[key] < 1:
             raise ValueError(f"{key} must be a positive integer")
-    for name in _WEIGHT_MODELS:
+    required_weights = set(_WEIGHT_MODELS)
+    if config.get("schema") == common.PHASE2_EVAL_SCHEMA or "danks_p2" in config.get("weights", {}):
+        required_weights.add("danks_p2")
+    for name in sorted(required_weights):
         entry = config["weights"][name]
         _digest(entry["sha256"], f"{name} weight")
         if common.sha256_file(entry["path"]) != entry["sha256"]:
             raise ValueError(f"{name} checkpoint SHA256 mismatch")
-    if config.get("schema") == common.PHASE1_SCHEMA or "danks_pro" in config:
+    if config.get("schema") in common.PRO_SCHEMAS or "danks_pro" in config:
         config["danks_pro"] = common.validate_danks_pro_config(config.get("danks_pro"))
     common.configure_cpu()
     common.configure_imports(root, config)
@@ -161,10 +165,10 @@ def _agent(name, seat):
             from danks_arena_adapter import DanKSArenaAgent
             agent = DanKSArenaAgent(entry["path"], seat, expected_sha256=entry["sha256"],
                                     max_partitions=_CONFIG["max_partitions"])
-        elif name == "danks_pro":
+        elif name in _PRO_MODELS:
             pro_cfg = _CONFIG.get("danks_pro")
             if not isinstance(pro_cfg, dict):
-                raise ValueError("danks_pro configuration is required for model 'danks_pro'")
+                raise ValueError(f"danks_pro configuration is required for model {name!r}")
             from DanKS.retrieval.budget import RetrievalBudget
             from DanKSPro import PureExactConfig
             from danks_pro_arena_adapter import DanKSProArenaAgent
@@ -256,7 +260,7 @@ def _decision(agent, name, observation):
         raise ValueError(f"Illegal {name} action: {selected!r}")
     if name == "danks":
         diagnostics = _plain(agent.last_diagnostics)
-    elif name == "danks_pro":
+    elif name in _PRO_MODELS:
         diagnostics = _plain(dict(
             agent.last_diagnostics,
             action_id=selected,
@@ -338,7 +342,7 @@ def _check_diagnostics(row, obs):
             raise ValueError("DanKS candidate/logit evidence mismatch")
         _duration(diag["rank_sec"], "DanKS retrieval")
         _duration(diag["infer_sec"], "DanKS inference")
-    elif row["model"] == "danks_pro":
+    elif row["model"] in _PRO_MODELS:
         ids = diag.get("candidate_action_ids")
         if (not isinstance(ids, list) or not ids or len(ids) != len(set(ids))
                 or any(type(i) is not int or i not in legal for i in ids)

@@ -13,7 +13,9 @@ import sys
 
 ROUND_ROBIN_SCHEMA = "danks_cpu_round_robin_v1"
 PHASE1_SCHEMA = "danks_cpu_phase1_v1"
-SUPPORTED_SCHEMAS = frozenset({ROUND_ROBIN_SCHEMA, PHASE1_SCHEMA})
+PHASE2_EVAL_SCHEMA = "danks_cpu_phase2_eval_v1"
+PRO_SCHEMAS = frozenset({PHASE1_SCHEMA, PHASE2_EVAL_SCHEMA})
+SUPPORTED_SCHEMAS = frozenset({ROUND_ROBIN_SCHEMA, PHASE1_SCHEMA, PHASE2_EVAL_SCHEMA})
 
 WEIGHT_HASHES = {
     "danks": "91356edfd46ccfd54d03d5ce8bf181d3b31326d5650897a5a3d0c29e1bcedb08",
@@ -120,16 +122,17 @@ def resolve_config(root):
         raise ValueError("Unsupported CPU evaluation configuration")
     config = dict(raw)
     expected_sources = {"danks", "arena", "rlcard", "fabledan"}
-    if schema == PHASE1_SCHEMA:
+    if schema in PRO_SCHEMAS:
         expected_sources |= {"v3pro", "guandan"}
     if set(config["sources"]) != expected_sources:
         raise ValueError("Missing/unexpected source root")
     config["sources"] = {name: str(within(root, value)) for name,value in raw["sources"].items()}
-    if schema == PHASE1_SCHEMA:
+    if schema in PRO_SCHEMAS:
         config["danks_pro"] = validate_danks_pro_config(raw.get("danks_pro"))
     config["weights"] = {}
-    if set(raw["weights"]) != set(WEIGHT_HASHES):
-        raise ValueError("Exactly three model weights are required")
+    expected_weights = set(WEIGHT_HASHES) | ({"danks_p2"} if schema == PHASE2_EVAL_SCHEMA else set())
+    if set(raw["weights"]) != expected_weights:
+        raise ValueError("Missing/unexpected model weights for evaluation schema")
     for name, expected in WEIGHT_HASHES.items():
         entry = dict(raw["weights"][name])
         path = within(root, entry["path"])
@@ -137,6 +140,17 @@ def resolve_config(root):
             raise ValueError(f"Weight identity mismatch: {name}")
         entry["path"] = str(path)
         config["weights"][name] = entry
+    if schema == PHASE2_EVAL_SCHEMA:
+        entry = dict(raw["weights"]["danks_p2"])
+        expected_p2 = entry.get("sha256")
+        if (not isinstance(expected_p2, str) or len(expected_p2) != 64
+                or any(c not in "0123456789abcdef" for c in expected_p2)):
+            raise ValueError("Invalid danks_p2 weight SHA256")
+        path = within(root, entry["path"])
+        if sha256_file(path) != expected_p2:
+            raise ValueError("Weight identity mismatch: danks_p2")
+        entry["path"] = str(path)
+        config["weights"]["danks_p2"] = entry
     if not Path(config["weights"]["danzero"]["path"]).is_relative_to(config["sources"]["rlcard"]):
         raise ValueError("DanZero native checkpoint must remain in its source root")
     config["_root"] = str(root)

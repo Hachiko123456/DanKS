@@ -34,6 +34,11 @@ PHASE1_DANKS_PRO_CONFIG = {
     "pure_exact_time_budget_sec": 0.8,
     "pure_exact_risk_mode": "strict",
 }
+PHASE2_TRIBUTE_EVAL_CONFIG = {
+    "num_seeds": 8,
+    "rounds_per_segment": 3,
+    "max_hours": 2.5,
+}
 WEIGHT_HASHES = {
     "danks": "91356edfd46ccfd54d03d5ce8bf181d3b31326d5650897a5a3d0c29e1bcedb08",
     "fabledan": "86570527c988026f74e21e84bf2f50876ede1d38c962d196e444115cf3571310",
@@ -237,15 +242,16 @@ def _render_template(template, payload_sha, manifest_sha):
 
 def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
           rlcard_root=None, fabledan_root=None, danks_checkpoint=None, template=None,
-          profile="round_robin", danks_pro_config=None):
+          profile="round_robin", danks_pro_config=None, candidate_checkpoint=None,
+          candidate_label=None, tribute_eval_config=None):
     """Write output/{dataset,kernel}, returning identities and relative config.
 
     danks_root may be the repository, its versions/v3 directory, or the V3
     DanKS package itself. Checkpoint licensing is read only from the adjacent
     audited DanKS-Train source tree. No external tree is copied wholesale.
     """
-    if profile not in ("round_robin", "phase1"):
-        raise ValueError("profile must be 'round_robin' or 'phase1'")
+    if profile not in ("round_robin", "phase1", "phase2_eval"):
+        raise ValueError("profile must be 'round_robin', 'phase1', or 'phase2_eval'")
     if not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,49}", owner) is None:
         raise ValueError("owner must be one Kaggle account name")
     danks_root = _no_links(danks_root or PROJECT_ROOT).resolve(strict=True)
@@ -254,6 +260,16 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
     fable = _no_links(fabledan_root or PROJECT_ROOT.parent / "FableDan").resolve(strict=True)
     checkpoint = _no_links(danks_checkpoint or _default_checkpoint()).resolve(strict=True)
     template = _no_links(template or PROJECT_ROOT / "kaggle/cpu_evaluation.py")
+    is_pro_profile = profile in ("phase1", "phase2_eval")
+    candidate_path = None
+    candidate_sha = None
+    if profile == "phase2_eval":
+        if not candidate_checkpoint:
+            raise ValueError("candidate_checkpoint is required for profile 'phase2_eval'")
+        candidate_path = _no_links(candidate_checkpoint).resolve(strict=True)
+        if not candidate_path.is_file() or not stat.S_ISREG(candidate_path.stat().st_mode):
+            raise FileNotFoundError(f"Missing regular candidate checkpoint: {candidate_path}")
+        candidate_sha = _sha256_file(candidate_path)
     package = next((path for path in (
         danks_root / "versions/v3/DanKS", danks_root / "DanKS", danks_root,
     ) if (path / "__init__.py").is_file()), None)
@@ -261,7 +277,7 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
         raise FileNotFoundError("DanKS V3 source package was not found")
     v3pro_package = None
     guandan_package = None
-    if profile == "phase1":
+    if is_pro_profile:
         v3pro_package = danks_root / "versions/v3pro/DanKSPro"
         if not (v3pro_package / "__init__.py").is_file():
             raise FileNotFoundError("DanKSPro V3Pro source package was not found")
@@ -287,7 +303,7 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
             add("application/cpu_eval/" + relative, path)
     add("application/examples/danks_arena_adapter.py",
         _source(PROJECT_ROOT, "examples/danks_arena_adapter.py"))
-    if profile == "phase1":
+    if is_pro_profile:
         add("application/examples/danks_pro_arena_adapter.py",
             _source(PROJECT_ROOT, "examples/danks_pro_arena_adapter.py"))
     extensions = {".py", ".cpp", ".c", ".cc", ".cxx", ".h", ".hpp"}
@@ -296,7 +312,7 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
             add("upstream/danks/DanKS/" + relative, path)
     if (package.parent / "pyproject.toml").is_file():
         add("upstream/danks/pyproject.toml", _source(package.parent, "pyproject.toml"))
-    if profile == "phase1":
+    if is_pro_profile:
         for relative, path in _walk(v3pro_package):
             if Path(relative).suffix == ".py":
                 add("upstream/v3pro/DanKSPro/" + relative, path)
@@ -317,16 +333,22 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
         "fabledan": ("weights/fabledan_weights.npz", _source(fable, "dist/fabledan_weights.npz")),
         "danzero": ("upstream/rlcard/" + DANZERO_CHECKPOINT, _source(rlcard, DANZERO_CHECKPOINT)),
     }
+    expected_weight_hashes = dict(WEIGHT_HASHES)
     for name, (relative, path) in weights.items():
-        if _sha256_file(path) != WEIGHT_HASHES[name]:
+        if _sha256_file(path) != expected_weight_hashes[name]:
             raise ValueError(f"{name} checkpoint SHA256 mismatch")
         add(relative, path)
+    if profile == "phase2_eval":
+        assert candidate_path is not None and candidate_sha is not None
+        weights["danks_p2"] = ("weights/danks_p2_candidate.pt", candidate_path)
+        expected_weight_hashes["danks_p2"] = candidate_sha
+        add("weights/danks_p2_candidate.pt", candidate_path)
     licensed_roots = {
         "danks": danks_root, "arena": arena, "rlcard": rlcard,
         "fabledan": fable, "danks-train": _weight_license_root(checkpoint),
     }
     for label, root in licensed_roots.items():
-        # Only relevant V3 (and V3Pro for phase1) licenses from DanKS repositories;
+        # Only relevant V3 (and V3Pro for phase1/phase2_eval) licenses from DanKS repositories;
         # external model roots retain all their own license/NOTICE files, excluding artifacts.
         roots = [("", root)]
         if label in {"danks", "danks-train"}:
@@ -334,7 +356,7 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
             if label == "danks" and package.parent != root:
                 v3 = package.parent
             roots = [("", root), ("versions/v3/", v3)] if v3.is_dir() and v3 != root else [("", root)]
-            if profile == "phase1" and label == "danks":
+            if is_pro_profile and label == "danks":
                 v3pro_dir = root / "versions/v3pro"
                 if v3pro_dir.is_dir():
                     roots.append(("versions/v3pro/", v3pro_dir))
@@ -345,7 +367,30 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
                 if path.is_file() and _license_file(path.name):
                     add("licenses/" + label + "/" + prefix + relative, path)
 
-    if profile == "phase1":
+    if profile == "phase2_eval":
+        from .common import PHASE2_EVAL_SCHEMA, validate_danks_pro_config
+        pro_cfg = dict(PHASE1_DANKS_PRO_CONFIG)
+        if danks_pro_config is not None:
+            pro_cfg.update(danks_pro_config)
+        pro_cfg = validate_danks_pro_config(pro_cfg)
+        tribute_cfg = dict(PHASE2_TRIBUTE_EVAL_CONFIG)
+        if tribute_eval_config is not None:
+            tribute_cfg.update(tribute_eval_config)
+        weight_cfg = {name: {"path": entry[0], "sha256": expected_weight_hashes[name]} for name, entry in weights.items()}
+        assert candidate_path is not None
+        weight_cfg["danks_p2"]["label"] = str(candidate_label or f"{candidate_path.parent.name}/{candidate_path.name}")
+        config = {
+            "schema": PHASE2_EVAL_SCHEMA,
+            "sources": {name: "upstream/" + name for name in ("danks", "v3pro", "guandan", "arena", "rlcard", "fabledan")},
+            "weights": weight_cfg,
+            "seeds": list(range(20261119, 20261129)), "levels": list("23456789TJQKA"),
+            "first_seats": list(range(4)),
+            "comparisons": [["danks_p2", "danks_pro"], ["danks_p2", "fabledan"], ["danks_p2", "danzero"]],
+            "max_steps": 1000, "max_partitions": 8,
+            "danks_pro": pro_cfg,
+            "tribute_eval": tribute_cfg,
+        }
+    elif profile == "phase1":
         from .common import validate_danks_pro_config
         pro_cfg = dict(PHASE1_DANKS_PRO_CONFIG)
         if danks_pro_config is not None:
@@ -354,7 +399,7 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
         config = {
             "schema": "danks_cpu_phase1_v1",
             "sources": {name: "upstream/" + name for name in ("danks", "v3pro", "guandan", "arena", "rlcard", "fabledan")},
-            "weights": {name: {"path": entry[0], "sha256": WEIGHT_HASHES[name]} for name, entry in weights.items()},
+            "weights": {name: {"path": entry[0], "sha256": expected_weight_hashes[name]} for name, entry in weights.items()},
             "seeds": list(range(20261119, 20261129)), "levels": list("23456789TJQKA"),
             "first_seats": list(range(4)),
             "comparisons": [["danks_pro", "fabledan"], ["danks_pro", "danzero"]],
@@ -365,7 +410,7 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
         config = {
             "schema": "danks_cpu_round_robin_v1",
             "sources": {name: "upstream/" + name for name in ("danks", "arena", "rlcard", "fabledan")},
-            "weights": {name: {"path": entry[0], "sha256": WEIGHT_HASHES[name]} for name, entry in weights.items()},
+            "weights": {name: {"path": entry[0], "sha256": expected_weight_hashes[name]} for name, entry in weights.items()},
             "seeds": list(range(20261119, 20261129)), "levels": list("23456789TJQKA"),
             "first_seats": list(range(4)),
             "comparisons": [["danks", "fabledan"], ["danks", "danzero"], ["fabledan", "danzero"]],
@@ -404,12 +449,17 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
             manifest["files"][relative] = write_member(zipped, relative, path)
         manifest["files"]["config.json"] = write_member(zipped, "config.json", _json_bytes(config))
         for name, (relative, _) in weights.items():
-            if manifest["files"][relative] != WEIGHT_HASHES[name]:
+            if manifest["files"][relative] != expected_weight_hashes[name]:
                 raise ValueError(f"{name} checkpoint changed during packaging")
         manifest_sha = write_member(zipped, "payload_manifest.json", _json_bytes(manifest))
     payload_sha = _sha256_file(archive)
     suffix = payload_sha[:16]
-    if profile == "phase1":
+    if profile == "phase2_eval":
+        dataset_id = f"{owner}/danks-phase2-cpu-eval-payload-{suffix}"
+        kernel_id = f"{owner}/danks-phase2-cpu-eval-{suffix}"
+        dataset_title = f"DanKS Phase2 CPU Eval Payload {suffix}"
+        kernel_title = f"DanKS Phase2 CPU Eval {suffix}"
+    elif profile == "phase1":
         dataset_id = f"{owner}/danks-phase1-cpu-payload-{suffix}"
         kernel_id = f"{owner}/danks-phase1-cpu-{suffix}"
         dataset_title = f"DanKS Phase 1 CPU payload {suffix}"
@@ -441,6 +491,11 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
 def build_phase1(output, **kwargs):
     """Build the Phase 1 V3Pro (budgeted retrieval + SafeGate + Rules + PureExact<=10) bundle."""
     return build(output, profile="phase1", **kwargs)
+
+
+def build_phase2_eval(output, *, candidate_checkpoint, **kwargs):
+    """Build the 0-GPU Phase 2 candidate formal CPU evaluation bundle (single-deal + tribute)."""
+    return build(output, profile="phase2_eval", candidate_checkpoint=candidate_checkpoint, **kwargs)
 
 
 PHASE2_GPU_PROBE_TRAIN_CONFIG = {
@@ -972,11 +1027,13 @@ def main():
     parser.add_argument("--owner", default="hachiko123")
     parser.add_argument(
         "--profile",
-        choices=("round_robin", "phase1", "kscb_extract", "phase2_align", "phase2_train"),
+        choices=("round_robin", "phase1", "phase2_eval", "kscb_extract", "phase2_align", "phase2_train"),
         default="round_robin",
     )
     parser.add_argument("--mode", choices=("probe", "full"), default="full")
     parser.add_argument("--kscb-dataset", default=None)
+    parser.add_argument("--candidate-checkpoint", default=None)
+    parser.add_argument("--candidate-label", default=None)
     parser.add_argument("--extra-dataset-source", action="append", default=[])
     parser.add_argument("--extra-kernel-source", action="append", default=[])
     for name in ("danks-root", "arena-root", "rlcard-root", "fabledan-root", "danks-checkpoint", "template"):
@@ -1018,6 +1075,7 @@ def main():
             for k in (
                 "output", "owner", "profile", "danks_root", "arena_root",
                 "rlcard_root", "fabledan_root", "danks_checkpoint", "template",
+                "candidate_checkpoint", "candidate_label",
             )
         }
         out = build(**build_args)

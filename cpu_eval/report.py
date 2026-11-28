@@ -7,6 +7,9 @@ import random
 from .common import save_json
 
 
+_PRO_MODELS = frozenset({"danks_pro", "danks_p2"})
+
+
 def _ci(values, seed=20261119):
     if len(values)<2:
         return None
@@ -40,7 +43,7 @@ def _telemetry(receipts, models):
                 if type(sec) in (int, float):
                     bucket["times"].append(float(sec))
                 diag = row.get("diagnostics") or {}
-                if row.get("model") == "danks_pro":
+                if row.get("model") in _PRO_MODELS:
                     if diag.get("budget_hit"):
                         bucket["budget_hits"] += 1
                     stage = diag.get("degradation_stage", 0)
@@ -79,7 +82,7 @@ def _telemetry(receipts, models):
             gt5_sec=sum(1 for t in times if t > 5.0),
             gt10_sec=sum(1 for t in times if t > 10.0),
         )
-        if m == "danks_pro":
+        if m in _PRO_MODELS:
             entry.update(
                 budget_hits=bucket["budget_hits"],
                 stage1_count=bucket["stage1"],
@@ -151,7 +154,7 @@ def write_reports(output,receipts,plan):
         for model,t in row.get("telemetry",{}).items():
             if t.get("decisions",0)>0:
                 extra=""
-                if model=="danks_pro":
+                if model in _PRO_MODELS:
                     extra=(f"budget={t['budget_hits']}(s1={t['stage1_count']},s2={t['stage2_count']}), "
                            f"sg={t['safe_gate_masked_steps']}, rules={t['rules_overrides']}, "
                            f"eg={t['endgame_completes']}/{t['endgame_attempts']}(ov={t['endgame_overrides']},to={t['endgame_timeouts']},err={t['endgame_errors']})")
