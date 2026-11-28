@@ -1,11 +1,12 @@
 """Pure GPU-bound Stage 2A KSCB human calibration & weakness-repair trainer for T4x2.
 
-Saturates both Tesla T4 GPUs via ``torch.nn.DataParallel`` (large batch size
-2048 = 1024 per T4, FP32 baseline) on pre-extracted KSCB ``.npz`` shards to:
-1. Repair ``v0.1.1``'s severe logit overconfidence / entropy collapse
-   (label-smoothed masked cross-entropy + temperature-softened reference KL);
-2. Upweight weak tactical slices (Bomb, Lead, Play, Levels 3..A, Tribute);
-3. Calibrate the Critic value head across all 13 levels and tribute states.
+Replaces fragile ``torch.nn.DataParallel`` (which triggers cuDNN ``nn.GRU``
+misaligned-address errors across replicas) with **isolated dual-process T4x2
+parallelism**: when 2+ GPUs are visible and ``--multi-gpu auto|on`` is enabled,
+two independent single-GPU processes saturate ``cuda:0`` and ``cuda:1``
+simultaneously—exploring a conservative calibration arm on GPU0 and a stronger
+calibration arm on GPU1 on the identical KSCB shards—then automatically selects
+and publishes the better ``best_aligned.pt`` on held-out ``val`` metrics.
 """
 from __future__ import annotations
 
@@ -13,7 +14,9 @@ import argparse
 import hashlib
 import json
 import math
+import multiprocessing as mp
 from pathlib import Path
+import shutil
 import time
 from typing import Any
 
@@ -48,7 +51,7 @@ def evaluate_shards(
     dataset: KSCBShardDataset,
     *,
     device: torch.device,
-    batch_size: int = 2048,
+    batch_size: int = 1024,
 ) -> dict[str, Any]:
     was_training = model.training
     model.eval()
@@ -140,24 +143,33 @@ def evaluate_shards(
             model.train()
 
 
-def run_alignment(args: argparse.Namespace) -> dict[str, Any]:
-    started = time.monotonic()
-    out_dir = Path(args.output)
-    out_dir.mkdir(parents=True, exist_ok=True)
+def _selection_score(val_report: dict[str, Any], baseline_top1: float) -> float:
+    val_nll = float(val_report["overall"]["mean_nll"])
+    val_top1 = float(val_report["overall"]["top1"])
+    # Penalize heavily if accuracy regresses below baseline - 0.5pp
+    penalty = max(0.0, (baseline_top1 - 0.005) - val_top1) * 20.0
+    # Slight reward for higher overall + bomb top1
+    bomb_top1 = float(val_report["slices"]["bomb"].get("top1", val_top1))
+    return val_nll + penalty - 0.5 * (val_top1 - baseline_top1) - 0.25 * bomb_top1
 
-    device = initialize_device(args.device)
+
+def _run_single_device(
+    args: argparse.Namespace,
+    *,
+    device_str: str,
+    out_dir: Path,
+    arm_name: str = "single",
+) -> dict[str, Any]:
+    started = time.monotonic()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    device = initialize_device(device_str)
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
     if is_accelerator(device):
         torch.set_float32_matmul_precision("high")
         seed_accelerator(device, args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-
-    use_dp = (
-        device.type == "cuda"
-        and torch.cuda.device_count() >= 2
-        and args.multi_gpu in ("auto", "on")
-    )
-    gpu_ids = list(range(torch.cuda.device_count())) if use_dp else []
 
     train_ds = KSCBShardDataset.from_dir(
         args.shard_dir,
@@ -171,15 +183,12 @@ def run_alignment(args: argparse.Namespace) -> dict[str, Any]:
     val_ds = KSCBShardDataset.from_dir(args.shard_dir, split="val")
 
     payload = torch.load(args.init_checkpoint, map_location="cpu", weights_only=True)
-    raw_model = build_selector_from_checkpoint(payload, device=device)
-    ref_raw = build_selector_from_checkpoint(payload, device=device).eval()
-    for p in ref_raw.parameters():
+    model = build_selector_from_checkpoint(payload, device=device)
+    ref_model = build_selector_from_checkpoint(payload, device=device).eval()
+    for p in ref_model.parameters():
         p.requires_grad_(False)
 
-    model: torch.nn.Module = torch.nn.DataParallel(raw_model, device_ids=gpu_ids) if use_dp else raw_model
-    ref_model: torch.nn.Module = torch.nn.DataParallel(ref_raw, device_ids=gpu_ids) if use_dp else ref_raw
-
-    optimizer = torch.optim.AdamW(raw_model.parameters(), lr=args.lr, weight_decay=args.weight_decay, eps=1e-5)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay, eps=1e-5)
     steps_per_epoch = max(1, math.ceil(len(train_ds) / args.batch_size))
     total_steps = steps_per_epoch * max(1, args.epochs)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -188,20 +197,21 @@ def run_alignment(args: argparse.Namespace) -> dict[str, Any]:
 
     baseline_val = evaluate_shards(model, val_ds, device=device, batch_size=args.eval_batch_size)
     print(
-        f"[kscb-align] device={device} multi_gpu={use_dp}({gpu_ids}) train={len(train_ds)} val={len(val_ds)} "
-        f"baseline_val={json.dumps(baseline_val['overall'])} bomb={json.dumps(baseline_val['slices']['bomb'])}",
+        f"[kscb-align:{arm_name}] dev={device} lr={args.lr} ref_kl={args.ref_kl_coef} smooth={args.label_smoothing} "
+        f"train={len(train_ds)} val={len(val_ds)} "
+        f"base_top1={baseline_val['overall']['top1']} base_nll={baseline_val['overall']['mean_nll']} "
+        f"base_bomb={baseline_val['slices']['bomb'].get('top1')}",
         flush=True,
     )
 
+    baseline_top1 = float(baseline_val["overall"].get("top1", 0.0))
     best_score = float("inf")
     best_epoch = 0
     best_val = baseline_val
-    baseline_top1 = float(baseline_val["overall"].get("top1", 0.0))
-    best_path = out_dir / "best_aligned.pt"
-    latest_path = out_dir / "latest_aligned.pt"
+    best_path = out_dir / ("best_aligned.pt" if arm_name == "single" else "arm_best.pt")
+    latest_path = out_dir / ("latest_aligned.pt" if arm_name == "single" else "arm_latest.pt")
     metrics_path = out_dir / "align_metrics.jsonl"
 
-    history_rows: list[dict[str, Any]] = []
     skipped_nonfinite_total = 0
 
     for epoch in range(1, args.epochs + 1):
@@ -254,7 +264,7 @@ def run_alignment(args: argparse.Namespace) -> dict[str, Any]:
                 ep_skipped += 1
                 continue
             loss.backward()
-            gnorm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), args.max_grad_norm)
+            gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
             if not bool(torch.isfinite(gnorm)):
                 optimizer.zero_grad(set_to_none=True)
                 ep_skipped += 1
@@ -268,17 +278,12 @@ def run_alignment(args: argparse.Namespace) -> dict[str, Any]:
             n_batches += 1
 
         if device.type == "cuda":
-            for gid in (gpu_ids or [device.index or 0]):
-                torch.cuda.synchronize(gid)
+            torch.cuda.synchronize(device)
 
         skipped_nonfinite_total += ep_skipped
         ep_sec = time.perf_counter() - ep_t0
         val_report = evaluate_shards(model, val_ds, device=device, batch_size=args.eval_batch_size)
-        val_nll = float(val_report["overall"]["mean_nll"])
-        val_top1 = float(val_report["overall"]["top1"])
-        # Penalize if top1 drops below baseline - 0.005 so calibration never sacrifices accuracy
-        penalty = max(0.0, (baseline_top1 - 0.005) - val_top1) * 20.0
-        sel_score = val_nll + penalty
+        sel_score = _selection_score(val_report, baseline_top1)
         is_best = sel_score < best_score
         if is_best:
             best_score = sel_score
@@ -286,10 +291,14 @@ def run_alignment(args: argparse.Namespace) -> dict[str, Any]:
             best_val = val_report
             torch.save(
                 build_selector_checkpoint_payload(
-                    raw_model,
+                    model,
                     metadata={
                         "stage": "phase2_stage2a_kscb_align",
+                        "arm": arm_name,
                         "epoch": epoch,
+                        "lr": args.lr,
+                        "ref_kl_coef": args.ref_kl_coef,
+                        "label_smoothing": args.label_smoothing,
                         "val_overall": val_report["overall"],
                         "val_slices": val_report["slices"],
                     },
@@ -298,11 +307,12 @@ def run_alignment(args: argparse.Namespace) -> dict[str, Any]:
             )
 
         peak_vram = (
-            [round(torch.cuda.max_memory_allocated(g) / (1024 * 1024), 1) for g in (gpu_ids or [device.index or 0])]
+            round(torch.cuda.max_memory_allocated(device) / (1024 * 1024), 1)
             if device.type == "cuda"
-            else [0.0]
+            else 0.0
         )
         row = {
+            "arm": arm_name,
             "epoch": epoch,
             "lr": round(float(optimizer.param_groups[0]["lr"]), 8),
             "train_ce": round(ce_sum / max(1, n_batches), 5),
@@ -312,41 +322,50 @@ def run_alignment(args: argparse.Namespace) -> dict[str, Any]:
             "epoch_sec": round(ep_sec, 2),
             "samples_per_sec": round(len(train_ds) / max(1e-6, ep_sec), 1),
             "peak_vram_mb": peak_vram,
+            "selection_score": round(sel_score, 5),
             "is_best": is_best,
             "val": val_report,
         }
-        history_rows.append(row)
         with metrics_path.open("a", encoding="utf-8") as mf:
             mf.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
         print(
-            f"[kscb-align] ep={epoch}/{args.epochs} sec={ep_sec:.1f}s ({row['samples_per_sec']} samp/s) "
+            f"[kscb-align:{arm_name}] ep={epoch}/{args.epochs} sec={ep_sec:.1f}s ({row['samples_per_sec']} samp/s) "
             f"ce={row['train_ce']:.4f} kl={row['train_ref_kl']:.4f} "
-            f"val_top1={val_top1:.4f} val_nll={val_nll:.4f} val_ent={val_report['overall']['mean_entropy']:.3f} "
-            f"bomb_top1={val_report['slices']['bomb'].get('top1')} best={is_best}",
+            f"val_top1={val_report['overall']['top1']:.4f} val_nll={val_report['overall']['mean_nll']:.4f} "
+            f"val_ent={val_report['overall']['mean_entropy']:.3f} "
+            f"bomb={val_report['slices']['bomb'].get('top1')} lead={val_report['slices']['lead'].get('top1')} "
+            f"val_ev={val_report['value'].get('ev')} vram={peak_vram}MB best={is_best}",
             flush=True,
         )
 
     torch.save(
         build_selector_checkpoint_payload(
-            raw_model,
-            metadata={"stage": "phase2_stage2a_kscb_align_latest", "epoch": args.epochs},
+            model,
+            metadata={"stage": "phase2_stage2a_kscb_align_latest", "arm": arm_name, "epoch": args.epochs},
         ),
         latest_path,
     )
     if not best_path.exists():
-        torch.save(build_selector_checkpoint_payload(raw_model), best_path)
+        torch.save(build_selector_checkpoint_payload(model), best_path)
 
     report = {
         "schema": "danks_phase2_stage2a_align_v1",
+        "arm": arm_name,
         "device": str(device),
         "device_name": device_name(device),
-        "multi_gpu": use_dp,
-        "gpu_ids": gpu_ids,
+        "hparams": {
+            "lr": args.lr,
+            "ref_kl_coef": args.ref_kl_coef,
+            "ref_kl_temperature": args.ref_kl_temperature,
+            "label_smoothing": args.label_smoothing,
+            "value_coef": args.value_coef,
+            "batch_size": args.batch_size,
+            "epochs": args.epochs,
+        },
         "train_rows": len(train_ds),
         "val_rows": len(val_ds),
-        "epochs": args.epochs,
-        "batch_size": args.batch_size,
         "best_epoch": best_epoch,
+        "best_selection_score": round(best_score, 5),
         "best_checkpoint": str(best_path),
         "best_checkpoint_sha256": _sha256_file(best_path),
         "skipped_nonfinite_total": skipped_nonfinite_total,
@@ -360,6 +379,111 @@ def run_alignment(args: argparse.Namespace) -> dict[str, Any]:
     return report
 
 
+def _arm_worker_entry(
+    arm_name: str,
+    device_str: str,
+    arm_out: str,
+    args_dict: dict[str, Any],
+    result_q: Any,
+) -> None:
+    try:
+        ns = argparse.Namespace(**args_dict)
+        rep = _run_single_device(ns, device_str=device_str, out_dir=Path(arm_out), arm_name=arm_name)
+        result_q.put((arm_name, True, rep))
+    except BaseException as exc:
+        import traceback
+        result_q.put((arm_name, False, traceback.format_exc()))
+
+
+def run_alignment(args: argparse.Namespace) -> dict[str, Any]:
+    started = time.monotonic()
+    out_dir = Path(args.output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    use_dual_sweep = (
+        args.multi_gpu in ("auto", "on")
+        and args.device != "cpu"
+        and torch.cuda.is_available()
+        and torch.cuda.device_count() >= 2
+    )
+    if not use_dual_sweep:
+        return _run_single_device(args, device_str=args.device, out_dir=out_dir, arm_name="single")
+
+    # True Dual-T4 zero-contention parallelism: two isolated single-GPU processes
+    # saturating cuda:0 (conservative calibration) and cuda:1 (stronger calibration) simultaneously!
+    arm_configs = [
+        (
+            "gpu0_conservative",
+            "cuda:0",
+            {**vars(args)},
+        ),
+        (
+            "gpu1_strong",
+            "cuda:1",
+            {
+                **vars(args),
+                "lr": float(args.lr) * 2.0,
+                "ref_kl_coef": float(args.ref_kl_coef) * 0.4,
+                "label_smoothing": min(0.10, float(args.label_smoothing) + 0.01),
+                "seed": int(args.seed) + 17,
+            },
+        ),
+    ]
+    ctx = mp.get_context("spawn")
+    result_q = ctx.Queue()
+    procs: list[mp.Process] = []
+    for arm_name, dev_str, cfg_dict in arm_configs:
+        arm_out = str(out_dir / f"arm_{arm_name}")
+        p = ctx.Process(target=_arm_worker_entry, args=(arm_name, dev_str, arm_out, cfg_dict, result_q))
+        p.start()
+        procs.append(p)
+
+    arm_reports: dict[str, dict[str, Any]] = {}
+    errors: dict[str, str] = {}
+    for _ in procs:
+        arm_name, ok, payload = result_q.get()
+        if ok:
+            arm_reports[arm_name] = payload
+        else:
+            errors[arm_name] = str(payload)
+    for p in procs:
+        p.join()
+    if errors:
+        raise RuntimeError(f"Dual-GPU alignment arm(s) failed: {errors}")
+
+    winner_name = min(arm_reports, key=lambda k: float(arm_reports[k]["best_selection_score"]))
+    winner = arm_reports[winner_name]
+    final_best = out_dir / "best_aligned.pt"
+    shutil.copy2(winner["best_checkpoint"], final_best)
+
+    combined = {
+        "schema": "danks_phase2_stage2a_align_v1",
+        "mode": "dual_gpu_parallel_sweep",
+        "gpu_ids": [0, 1],
+        "winner_arm": winner_name,
+        "best_epoch": winner["best_epoch"],
+        "best_checkpoint": str(final_best),
+        "best_checkpoint_sha256": _sha256_file(final_best),
+        "train_rows": winner["train_rows"],
+        "val_rows": winner["val_rows"],
+        "skipped_nonfinite_total": sum(int(r["skipped_nonfinite_total"]) for r in arm_reports.values()),
+        "elapsed_sec": round(time.monotonic() - started, 2),
+        "baseline_val": winner["baseline_val"],
+        "best_val": winner["best_val"],
+        "arms": arm_reports,
+    }
+    (out_dir / "align_report.json").write_text(
+        json.dumps(combined, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    print(
+        f"[kscb-align] dual-GPU winner={winner_name} (score={winner['best_selection_score']}) "
+        f"val_top1={winner['best_val']['overall']['top1']} val_nll={winner['best_val']['overall']['mean_nll']} "
+        f"bomb_top1={winner['best_val']['slices']['bomb'].get('top1')} elapsed={combined['elapsed_sec']}s",
+        flush=True,
+    )
+    return combined
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--shard-dir", required=True, help="Directory containing KSCB .npz shards and shards_manifest.json.")
@@ -368,8 +492,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="auto")
     p.add_argument("--multi-gpu", choices=("auto", "on", "off"), default="auto")
     p.add_argument("--epochs", type=int, default=6)
-    p.add_argument("--batch-size", type=int, default=2048)
-    p.add_argument("--eval-batch-size", type=int, default=2048)
+    p.add_argument("--batch-size", type=int, default=1024)
+    p.add_argument("--eval-batch-size", type=int, default=1024)
     p.add_argument("--lr", type=float, default=3.0e-5)
     p.add_argument("--min-lr-ratio", type=float, default=0.1)
     p.add_argument("--weight-decay", type=float, default=1.0e-4)
@@ -394,6 +518,7 @@ def main(argv: list[str] | None = None) -> int:
         "[kscb-align] complete:",
         json.dumps(
             {
+                "winner_arm": report.get("winner_arm", report.get("arm", "single")),
                 "best_epoch": report["best_epoch"],
                 "elapsed_sec": report["elapsed_sec"],
                 "baseline_overall": report["baseline_val"]["overall"],

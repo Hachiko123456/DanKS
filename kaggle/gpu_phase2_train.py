@@ -221,7 +221,10 @@ print(json.dumps(info))
     # Auto-discover optional Stage 2A aligned checkpoint (init) & KSCB shards under /kaggle/input
     init_ckpt = ckpt
     if train_cfg.get("use_aligned_init", False) and not resume_src:
-        aligned_hits = sorted(p for p in input_root.rglob("best_aligned.pt") if p.is_file())
+        aligned_hits = sorted(
+            (p for p in input_root.rglob("best_aligned.pt") if p.is_file()),
+            key=lambda p: (len(p.parts), str(p)),
+        )
         if aligned_hits:
             init_ckpt = aligned_hits[0]
             note("aligned_init_discovered", init_checkpoint=str(init_ckpt))

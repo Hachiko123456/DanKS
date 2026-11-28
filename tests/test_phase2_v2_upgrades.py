@@ -300,6 +300,49 @@ def test_kscb_stage2a_align_then_stage2b_ppo_with_kscb_anchor_and_critic_replay(
     assert rows[1]["collect"]["avg_infer_batch"] >= 1.0
 
 
+def test_dual_process_align_arm_workers_spawn_cleanly(tmp_path: Path):
+    import multiprocessing as mp
+    from DanKS.training.kscb_gpu_align import _arm_worker_entry
+
+    shards = tmp_path / "shards_mp"
+    _write_synthetic_shards(shards, n_train=48, n_val=24)
+    init_p = tmp_path / "tiny_mp.pt"
+    torch.save(
+        build_selector_checkpoint_payload(
+            EfficientTeamBeliefTop10Selector(STATE_DIM, CANDIDATE_DIM, hidden_dim=32, candidate_hidden_dim=24)
+        ),
+        init_p,
+    )
+    base_args = vars(
+        align_arg_parser().parse_args([
+            "--shard-dir", str(shards),
+            "--init-checkpoint", str(init_p),
+            "--output", str(tmp_path / "out"),
+            "--device", "cpu",
+            "--epochs", "1",
+            "--batch-size", "24",
+            "--eval-batch-size", "24",
+            "--lr", "3e-4",
+        ])
+    )
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    p1 = ctx.Process(target=_arm_worker_entry, args=("gpu0_conservative", "cpu", str(tmp_path / "out" / "arm_a"), base_args, q))
+    p2 = ctx.Process(target=_arm_worker_entry, args=("gpu1_strong", "cpu", str(tmp_path / "out" / "arm_b"), {**base_args, "lr": 6e-4, "seed": 2043}, q))
+    p1.start()
+    p2.start()
+    reps = {}
+    for _ in range(2):
+        name, ok, payload = q.get(timeout=60)
+        assert ok, payload
+        reps[name] = payload
+    p1.join(timeout=15)
+    p2.join(timeout=15)
+    assert set(reps) == {"gpu0_conservative", "gpu1_strong"}
+    assert Path(reps["gpu0_conservative"]["best_checkpoint"]).name == "arm_best.pt"
+    assert Path(reps["gpu1_strong"]["best_checkpoint"]).name == "arm_best.pt"
+
+
 def test_real_kscb_extract_shards_smoke_if_dataset_present(tmp_path: Path):
     kscb_path = Path(r"d:\project\DanKS\datasets\guandan_matches.jsonl.gz")
     if not kscb_path.is_file():

@@ -519,8 +519,8 @@ KSCB_EXTRACT_CONFIG = {
 PHASE2_GPU_ALIGN_CONFIG = {
     "multi_gpu": "auto",
     "epochs": 6,
-    "batch_size": 2048,
-    "eval_batch_size": 2048,
+    "batch_size": 1024,
+    "eval_batch_size": 1024,
     "lr": 3.0e-5,
     "min_lr_ratio": 0.1,
     "weight_decay": 1.0e-4,
