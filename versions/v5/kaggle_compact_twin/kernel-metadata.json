@@ -1,0 +1,22 @@
+{
+  "id": "hachiko123/danks-v5-compact-native-twin-t4x2",
+  "title": "DanKS v5 Compact Native Twin T4x2",
+  "code_file": "kaggle_compact_native_twin_t4x2.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [
+    "gpu"
+  ],
+  "dataset_sources": [
+    "hachiko123/danks-v51-step2-payload"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [
+    "hachiko123/danks-v51-step3-dual-50k-solo-20k"
+  ],
+  "model_sources": []
+}
