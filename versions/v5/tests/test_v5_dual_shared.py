@@ -748,8 +748,8 @@ def test_runner_precision_context_restores_training_config() -> None:
 def test_fp32_eval_per_game_determinism_across_batch_and_envs() -> None:
     """Verify P0-2 + Extra #1: per-game bit-exact consistency across min_batch, num_envs, num_threads, and repeats."""
     cpp = _require_cpp()
+    from DanKS_v5.rl.diag_dual_shared_step1_3 import make_deals_v5
     from DanKS_v5.rl.eval_dual_shared_acceptance import _run_match
-    from DanKS_v5.rl.pareto_gate import make_deals_v5
 
     u0080_path = _REPO_ROOT / "runs/v51_step3_kaggle_out/out/dual_50k_s1/deploy_actor_u0080.pt"
     dev = "cuda" if torch.cuda.is_available() else "cpu"

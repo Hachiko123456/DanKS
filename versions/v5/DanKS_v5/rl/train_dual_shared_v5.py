@@ -75,6 +75,7 @@ from DanKS_v5.rl.csr_buffer import CSRRolloutBuffer, PARTNER_MODE_SELFPLAY
 from DanKS_v5.rl.diag_dual_shared_step1_3 import (
     EXPECTED_U0080_SHA256,
     compute_coop_defect_metrics,
+    make_deals_v5,
     verify_checkpoint_sha256,
 )
 from DanKS_v5.rl.gpu_batch_runner import (
@@ -89,7 +90,6 @@ from DanKS_v5.rl.gpu_batch_runner import (
     SLOT_V5_HCO_WINNER,
     SLOT_V46_CHAMP,
 )
-from DanKS_v5.rl.pareto_gate import make_deals_v5
 from DanKS_v5.rl.ppo_trainer import PPOConfigV5, PPOTrainerV5, resolve_ppo_batch_budget
 from DanKS_v5.rl.watchdog import _atomic_save_json
 

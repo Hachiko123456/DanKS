@@ -43,6 +43,7 @@ from DanKS_v5.core.schema import (
     ACTION_COL_IS_BOMB_FAMILY,
     ACTION_COL_IS_FREE_LEAD_CTX,
     ACTION_COL_IS_PASS,
+    CARD_DIM,
     SYN_COL_BOMB_PARTNER_CHEAPER,
     SYN_COL_EXACT_FEED_WEAK,
     SYN_COL_PARTNER_FINISH_1T_NB,
@@ -56,11 +57,36 @@ from DanKS_v5.rl.gpu_batch_runner import (
     SLOT_V5_CURRENT,
     SLOT_V46_CHAMP,
 )
-from DanKS_v5.rl.pareto_gate import make_deals_v5
 
 DEFAULT_U0080_CKPT = _REPO_ROOT / "runs/v51_step3_kaggle_out/out/dual_50k_s1/deploy_actor_u0080.pt"
 DEFAULT_V46_CKPT = _REPO_ROOT / "runs/v46_cf_pi_eval/v46_r2_iter03_best_cand.pt"
 EXPECTED_U0080_SHA256 = "c1c0f2fc9d7f8f831dfb69e7f2954b538974fdabfd370cab4166d63b70d5b760"
+
+
+def make_deals_v5(seed_start: int, n_deals: int) -> list[dict[str, Any]]:
+    """Pre-generate deterministic Guandan deals using C++20 ``danks_v5`` ``FastTable`` (zero v4.data deps)."""
+    cpp = native_bridge.require_native_module()
+    FastTable = cpp.FastTable
+    deals: list[dict[str, Any]] = []
+    for g in range(int(n_deals)):
+        tmp = FastTable(512)
+        tmp.reset_seeded(int(seed_start + g), g % 13, g % 4, 0)
+        h54 = tmp.hands_54()
+        dealt = np.zeros((4, 27), dtype=np.uint8)
+        for s in range(4):
+            cs: list[int] = []
+            for cid in range(CARD_DIM):
+                cs.extend([cid] * int(h54[s, cid]))
+            dealt[s, :] = np.asarray(cs, dtype=np.uint8)
+        deals.append(
+            {
+                "seed": int(seed_start + g),
+                "lvl_idx": int(tmp.level_idx),
+                "fp": int(tmp.first_player),
+                "dealt": dealt,
+            }
+        )
+    return deals
 
 
 def sha256_file(path: Path) -> str:

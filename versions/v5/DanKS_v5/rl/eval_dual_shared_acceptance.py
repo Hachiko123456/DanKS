@@ -58,6 +58,7 @@ from DanKS_v5.rl.diag_dual_shared_step1_3 import (
     EXPECTED_U0080_SHA256,
     _ci_stats,
     compute_coop_defect_metrics,
+    make_deals_v5,
     verify_checkpoint_sha256,
 )
 from DanKS_v5.rl.gpu_batch_runner import (
@@ -68,7 +69,6 @@ from DanKS_v5.rl.gpu_batch_runner import (
     SLOT_V5_HCO_AVG,
     SLOT_V46_CHAMP,
 )
-from DanKS_v5.rl.pareto_gate import make_deals_v5
 
 SPLIT_SEED_BASE = {
     "dev_select": 615_000_000,

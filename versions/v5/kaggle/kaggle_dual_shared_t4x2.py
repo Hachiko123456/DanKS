@@ -60,7 +60,8 @@ EXPECTED_U0080_SHA256 = "c1c0f2fc9d7f8f831dfb69e7f2954b538974fdabfd370cab4166d63
 
 WORK_ROOT = Path(os.environ.get("DUAL_SHARED_WORK_ROOT", "/kaggle/working")).resolve()
 OUT_ROOT = WORK_ROOT / "out_dual_shared"
-REPO_DIR = Path(os.environ.get("DUAL_SHARED_REPO_DIR", str(WORK_ROOT / "DanKS"))).resolve()
+# Clone into /tmp so /kaggle/working stays clean (avoids polluting Kaggle's 500-file output limit with .git files)
+REPO_DIR = Path(os.environ.get("DUAL_SHARED_REPO_DIR", "/tmp/DanKS")).resolve()
 
 
 def _sha256(p: Path) -> str:
@@ -144,7 +145,7 @@ def main() -> int:
 
     # 3. Build C++20 native extension + verify shared-hand unit tests
     _run(
-        [sys.executable, "versions/v5/native/build_native.py", "--verify"],
+        [sys.executable, "versions/v5/native/build_native.py", "--march", "native", "--verify"],
         cwd=REPO_DIR,
         log_path=OUT_ROOT / "03_build_native.log",
     )
