@@ -68,9 +68,17 @@ def batch_action_static_features(actions: list[tuple[str, tuple[str, ...], str]]
 def batch_break_group_penalties(actions: list[Any], partitions: list[Any], profile: Any) -> list[float]:
     if danks_actor_core is None or not hasattr(danks_actor_core, "batch_break_group_penalties"):
         raise RuntimeError("C++ break-penalty batch is not available")
-    action_rows = [(action.kind, action.cards) for action in actions]
+    action_rows = [(action.kind, action.cards, action.rank or "") for action in actions]
     partition_rows = [
-        [(group.kind, group.cards) for group in partition.groups]
+        [
+            (
+                group.kind,
+                group.cards,
+                group.rank or "",
+                1 if (group.meta.get("wild_count") or group.meta.get("wild_as")) else 0,
+            )
+            for group in partition.groups
+        ]
         for partition in partitions
     ]
     return [

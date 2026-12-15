@@ -1,0 +1,61 @@
+{
+  "timestamp_utc": "2026-12-14T09:12:09+00:00",
+  "preset": "smoke",
+  "seed_base": 610010000,
+  "seed_end": 610010049,
+  "n_deals": 50,
+  "n_games": 800,
+  "deal_manifest_sha256": "6f5c420b59dd8a472eac84bc3401ff0fda7f1b1c6c499497daa90e5d5c76cb56",
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+  "torch_version": "2.9.1+cu126",
+  "amp_dtype": "fp16",
+  "chunk_size": 128,
+  "sha256": {
+    "v51": "c1c0f2fc9d7f8f831dfb69e7f2954b538974fdabfd370cab4166d63b70d5b760",
+    "a100": "28d5e670e076a22c4f215fdfe2e3e915534db173ef2dd4931d8e8584e9ee9d5b",
+    "v46": "fe4bb118975a4a34e76a4999b6c05d791d30fe3b88e0c9e2547625c5752d87ea",
+    "hco_avg": "c9bde493f731eb17448a340dde068b71cbab8b3a922b05441a53708d0ef674e4",
+    "hco_win": "5d089156fabedb752c11324fb6bac46726e035101856a76fb2e96c5828f88e5e",
+    "eval_acceptance_py": "3876031b13f128f6188483f3d5c2eda63feccd45ce7a9acf8c4fcb2f112faa5d",
+    "run_diag_610m_py": "4600a1cb92cdec677680045dfd46acc8c63a2c6afd0ac21b6d840d366e23c7dc"
+  },
+  "matchup_timings": {
+    "v51+hco_avg_vs_v46": {
+      "n_games": 200,
+      "elapsed_s": 13.98,
+      "games_per_s": 14.3,
+      "bomb_legal_turns": 2682
+    },
+    "a100+hco_avg_vs_v46": {
+      "n_games": 200,
+      "elapsed_s": 11.52,
+      "games_per_s": 17.35,
+      "bomb_legal_turns": 2644
+    },
+    "v51+v46_vs_v46": {
+      "n_games": 200,
+      "elapsed_s": 10.09,
+      "games_per_s": 19.82,
+      "bomb_legal_turns": 2864
+    },
+    "a100+v46_vs_v46": {
+      "n_games": 200,
+      "elapsed_s": 10.59,
+      "games_per_s": 18.88,
+      "bomb_legal_turns": 2771
+    }
+  },
+  "play_elapsed_s": 46.18,
+  "play_games_per_s": 17.32,
+  "cf_stats": {
+    "n_states": 240,
+    "n_rollouts": 5175,
+    "elapsed_s": 38.4,
+    "rollouts_per_s": 134.78,
+    "conservation_checks": 1920,
+    "m_sel": 4,
+    "m_eval": 4
+  },
+  "total_elapsed_s": 88.74
+}

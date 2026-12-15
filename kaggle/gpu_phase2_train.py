@@ -183,9 +183,12 @@ def main():
     gpu_check = f"""
 import json, torch
 from DanKS.retrieval import native_cover, native_actor_core
+from DanKS.training.behavior_audit import run_retrieval_regression_checks
 from DanKS.training.model import build_selector_from_checkpoint
 from DanKS.training.schema import STATE_DIM, CANDIDATE_DIM, TOPK, HISTORY_LENGTH, HISTORY_EVENT_DIM
 assert native_cover.available() and native_actor_core.available(), "C++ native kernels unavailable"
+checks = run_retrieval_regression_checks()
+assert checks["passed"], "Retrieval regression checks failed"
 assert torch.cuda.is_available(), "CUDA GPU unavailable"
 dev = torch.device("cuda:0")
 payload = torch.load({str(ckpt)!r}, map_location="cpu", weights_only=True)
@@ -204,7 +207,7 @@ info = dict(
     cuda_count=torch.cuda.device_count(),
     devices=[torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())],
     peak_vram_mb=round(torch.cuda.max_memory_allocated(dev)/(1024*1024), 1),
-    native_cover=True, native_actor_core=True, fp32_smoke_ok=True,
+    native_cover=True, native_actor_core=True, fp32_smoke_ok=True, retrieval_checks_passed=True,
 )
 print(json.dumps(info))
 """
@@ -218,16 +221,25 @@ print(json.dumps(info))
     train_out = WORK / "training"
     resume_src = os.environ.get("DANKS_PHASE2_RESUME", "").strip()
 
-    # Auto-discover optional Stage 2A aligned checkpoint (init) & KSCB shards under /kaggle/input
+    # Auto-discover optional Stage 2A aligned checkpoint (init & ref-KL / aligned_init opponent anchor)
+    # even during auto-resume so ref_kl_use_init and aligned_anchor_prob never fall back to raw V1.
     init_ckpt = ckpt
-    if train_cfg.get("use_aligned_init", False) and not resume_src:
-        aligned_hits = sorted(
-            (p for p in input_root.rglob("best_aligned.pt") if p.is_file()),
-            key=lambda p: (len(p.parts), str(p)),
-        )
-        if aligned_hits:
-            init_ckpt = aligned_hits[0]
-            note("aligned_init_discovered", init_checkpoint=str(init_ckpt))
+    if train_cfg.get("use_aligned_init", False):
+        bundled_aligned = config.get("weights", {}).get("aligned_init")
+        if bundled_aligned:
+            bundled_path = root / bundled_aligned["path"]
+            if digest(bundled_path) != bundled_aligned["sha256"]:
+                raise ValueError("Bundled aligned_init checkpoint SHA256 mismatch")
+            init_ckpt = bundled_path
+            note("aligned_init_bundled", init_checkpoint=str(init_ckpt), sha256=bundled_aligned["sha256"])
+        else:
+            aligned_hits = sorted(
+                (p for p in input_root.rglob("best_aligned.pt") if p.is_file()),
+                key=lambda p: (len(p.parts), str(p)),
+            )
+            if aligned_hits:
+                init_ckpt = aligned_hits[0]
+                note("aligned_init_discovered", init_checkpoint=str(init_ckpt))
 
     kscb_shard_dir = ""
     if train_cfg.get("use_kscb_anchor", False):
@@ -276,15 +288,35 @@ print(json.dumps(info))
         "--clip-ratio", str(train_cfg["clip_ratio"]),
         "--target-kl", str(train_cfg["target_kl"]),
         "--entropy-coef", str(train_cfg["entropy_coef"]),
+        "--entropy-min-coef", str(train_cfg.get("entropy_min_coef", -1.0)),
+        "--entropy-anneal-updates", str(train_cfg.get("entropy_anneal_updates", 0)),
+        "--rollout-temp", str(train_cfg.get("rollout_temp", 1.0)),
+        "--rollout-min-temp", str(train_cfg.get("rollout_min_temp", 1.0)),
+        "--rollout-temp-anneal-updates", str(train_cfg.get("rollout_temp_anneal_updates", 0)),
+        "--first-place-bonus", str(train_cfg.get("first_place_bonus", 0.0)),
+        "--last-place-penalty", str(train_cfg.get("last_place_penalty", 0.0)),
+        "--double-down-scale", str(train_cfg.get("double_down_scale", 1.0)),
+        "--double-up-scale", str(train_cfg.get("double_up_scale", 1.0)),
         "--team-belief-coef", str(train_cfg["team_belief_coef"]),
         "--ref-kl-coef", str(train_cfg["ref_kl_coef"]),
         "--ref-kl-temperature", str(train_cfg.get("ref_kl_temperature", 1.5)),
+        "--ref-kl-anneal-updates", str(train_cfg.get("ref_kl_anneal_updates", 0)),
+        "--ref-kl-min-coef", str(train_cfg.get("ref_kl_min_coef", 0.0)),
+        "--logit-l2-coef", str(train_cfg.get("logit_l2_coef", 0.0)),
+        "--tactical-bomb-share", str(train_cfg.get("tactical_bomb_share", 0.05)),
+        "--tactical-must-block-share", str(train_cfg.get("tactical_must_block_share", 0.0)),
         "--critic-warmup-updates", str(train_cfg["critic_warmup_updates"]),
         "--critic-replay-capacity", str(train_cfg.get("critic_replay_capacity", 65536)),
         "--critic-replay-samples", str(train_cfg.get("critic_replay_samples", 16384)),
         "--critic-replay-epochs", str(train_cfg.get("critic_replay_epochs", 2)),
         "--critic-replay-batch-size", str(train_cfg.get("critic_replay_batch_size", 1024)),
         "--min-best-anchor-games", str(train_cfg.get("min_best_anchor_games", 80)),
+        "--self-play-prob", str(train_cfg.get("self_play_prob", 0.40)),
+        "--anchor-prob", str(train_cfg.get("anchor_prob", 0.25)),
+        "--aligned-anchor-prob", str(train_cfg.get("aligned_anchor_prob", 0.0)),
+        "--historical-prob", str(train_cfg.get("historical_prob", 0.25)),
+        "--retrieval-prob", str(train_cfg.get("retrieval_prob", 0.10)),
+        "--aggressive-retrieval-prob", str(train_cfg.get("aggressive_retrieval_prob", 0.0)),
         "--league-add-every", str(train_cfg["league_add_every"]),
         "--save-every-updates", str(train_cfg["save_every_updates"]),
         "--keep-snapshots", str(train_cfg["keep_snapshots"]),
@@ -292,6 +324,10 @@ print(json.dumps(info))
         "--max-hours", str(train_cfg["max_hours"]),
         "--seed", str(train_cfg["seed"]),
     ]
+    if train_cfg.get("ref_kl_use_init", False):
+        args.append("--ref-kl-use-init")
+    if train_cfg.get("stochastic_league_opponents", False):
+        args.append("--stochastic-league-opponents")
     if train_cfg.get("rollout_fast_budget", False):
         args.append("--rollout-fast-budget")
     if kscb_shard_dir:
@@ -301,6 +337,10 @@ print(json.dumps(info))
             "--kscb-aux-steps", str(train_cfg.get("kscb_aux_steps", 4)),
             "--kscb-aux-batch-size", str(train_cfg.get("kscb_aux_batch_size", 512)),
             "--kscb-label-smoothing", str(train_cfg.get("kscb_label_smoothing", 0.05)),
+            "--kscb-bomb-weight", str(train_cfg.get("kscb_bomb_weight", 1.0)),
+            "--kscb-lead-weight", str(train_cfg.get("kscb_lead_weight", 1.25)),
+            "--kscb-play-weight", str(train_cfg.get("kscb_play_weight", 1.0)),
+            "--kscb-opening-single-weight", str(train_cfg.get("kscb_opening_single_weight", 1.0)),
         ])
     if resume_src:
         res_path = Path(resume_src).resolve(strict=True)
@@ -308,12 +348,15 @@ print(json.dumps(info))
             raise ValueError("Resume directory must reside under Kaggle input root")
         shutil.copytree(res_path, train_out, symlinks=False)
         args.extend(["--resume-dir", str(train_out), "--allow-lr-override"])
+        if init_ckpt != ckpt:
+            args.extend(["--init-checkpoint", str(init_ckpt)])
     else:
         args.extend(["--init-checkpoint", str(init_ckpt)])
 
     command(args, env=env, cwd=root, log_name="train.log")
     summary = json.loads((train_out / "session_summary.json").read_text(encoding="utf-8"))
     write(WORK / "delivery.json", dict(status="ok", payload_sha256=PAYLOAD_SHA256, **summary))
+    shutil.rmtree(WORK / "payload", ignore_errors=True)
     note("training_saved", **summary)
 
 

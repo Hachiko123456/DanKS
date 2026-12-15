@@ -25,6 +25,13 @@ import torch
 import torch.nn.functional as F
 
 from DanKS.training.accelerator import device_name, initialize_device, is_accelerator, seed_accelerator
+from DanKS.training.behavior_audit import (
+    audit_behavior_from_arrays,
+    compute_logit_l2_loss,
+    format_behavior_scorecard,
+    run_endgame_2to3_audit,
+    soften_policy_head,
+)
 from DanKS.training.checkpoint_manager import build_selector_checkpoint_payload
 from DanKS.training.kscb_shards import (
     FLAG_BOMB,
@@ -60,6 +67,8 @@ def evaluate_shards(
         all_top3: list[np.ndarray] = []
         all_nll: list[np.ndarray] = []
         all_ent: list[np.ndarray] = []
+        all_pred: list[np.ndarray] = []
+        all_logits: list[np.ndarray] = []
         all_flags: list[np.ndarray] = []
         all_val_pred: list[np.ndarray] = []
         all_val_true: list[np.ndarray] = []
@@ -81,7 +90,8 @@ def evaluate_shards(
             nll = -log_probs.gather(1, y.unsqueeze(1)).squeeze(1)
             ent = -(torch.where(m > 0, probs * log_probs, logits.new_zeros(()))).sum(dim=-1)
 
-            top1 = (masked_logits.argmax(dim=-1) == y).float()
+            pred = masked_logits.argmax(dim=-1)
+            top1 = (pred == y).float()
             k3 = min(3, masked_logits.shape[-1])
             top3_idx = masked_logits.topk(k3, dim=-1).indices
             top3 = (top3_idx == y.unsqueeze(1)).any(dim=-1).float()
@@ -90,6 +100,8 @@ def evaluate_shards(
             all_top3.append(top3.cpu().numpy())
             all_nll.append(nll.cpu().numpy())
             all_ent.append(ent.cpu().numpy())
+            all_pred.append(pred.cpu().numpy())
+            all_logits.append(logits.cpu().numpy())
             all_flags.append(batch["flags"])
             all_val_pred.append(values.cpu().numpy())
             all_val_true.append(batch["returns"])
@@ -99,6 +111,8 @@ def evaluate_shards(
         top3_a = np.concatenate(all_top3)
         nll_a = np.concatenate(all_nll)
         ent_a = np.concatenate(all_ent)
+        pred_a = np.concatenate(all_pred)
+        logits_a = np.concatenate(all_logits, axis=0)
         flags_a = np.concatenate(all_flags)
         v_pred = np.concatenate(all_val_pred)
         v_true = np.concatenate(all_val_true)
@@ -126,10 +140,22 @@ def evaluate_shards(
             val_metrics["mse"] = round(mse, 4)
             val_metrics["ev"] = round(ev, 4)
 
+        behavior = audit_behavior_from_arrays(
+            dataset.state,
+            dataset.candidates,
+            dataset.mask,
+            pred_a,
+            logits=logits_a,
+            model=model,
+        )
+        endgame_2to3 = run_endgame_2to3_audit(model, device=device)
+
         all_mask = np.ones(len(top1_a), dtype=bool)
         return {
             "overall": _slice(all_mask),
             "value": val_metrics,
+            "behavior": behavior,
+            "endgame_2to3": endgame_2to3,
             "slices": {
                 "lead": _slice((flags_a & FLAG_LEAD) != 0),
                 "bomb": _slice((flags_a & FLAG_BOMB) != 0),
@@ -146,11 +172,38 @@ def evaluate_shards(
 def _selection_score(val_report: dict[str, Any], baseline_top1: float) -> float:
     val_nll = float(val_report["overall"]["mean_nll"])
     val_top1 = float(val_report["overall"]["top1"])
-    # Penalize heavily if accuracy regresses below baseline - 0.5pp
-    penalty = max(0.0, (baseline_top1 - 0.005) - val_top1) * 20.0
-    # Slight reward for higher overall + bomb top1
-    bomb_top1 = float(val_report["slices"]["bomb"].get("top1", val_top1))
-    return val_nll + penalty - 0.5 * (val_top1 - baseline_top1) - 0.25 * bomb_top1
+    # Guard against severe top1 collapse while allowing cleaner calibration to beat an overconfident baseline.
+    acc_penalty = max(0.0, (baseline_top1 - 0.02) - val_top1) * 15.0
+    beh = val_report.get("behavior") or {}
+    beh_penalty = 0.0
+    oc_le5 = beh.get("partner_le5_oc_rate")
+    if oc_le5 is not None and int(beh.get("partner_le5_n", 0)) >= 5:
+        if float(oc_le5) > 0.05:
+            beh_penalty += (float(oc_le5) - 0.05) * 3.0
+    else:
+        oc = beh.get("partner_nonfinish_overcall_rate")
+        if oc is not None and float(oc) > 0.08:
+            beh_penalty += (float(oc) - 0.08) * 2.0
+    open_s = beh.get("opening_single_lead_rate")
+    if open_s is not None and float(open_s) > 0.38:
+        beh_penalty += (float(open_s) - 0.38) * 1.0
+    early_b = beh.get("early_unpressured_bomb_share")
+    if early_b is not None and float(early_b) > 0.18:
+        beh_penalty += (float(early_b) - 0.18) * 1.0
+    fin_acc = beh.get("immediate_finish_acc")
+    if fin_acc is not None and float(fin_acc) < 0.98:
+        beh_penalty += (0.98 - float(fin_acc)) * 3.0
+    vs_rate = beh.get("opp_vote_split_pass_rate")
+    if vs_rate is not None and float(vs_rate) > 0.005:
+        beh_penalty += (float(vs_rate) - 0.005) * 4.0
+    mb_pass = beh.get("must_block_pass_rate")
+    if mb_pass is not None and int(beh.get("must_block_n", 0)) >= 10 and float(mb_pass) > 0.15:
+        beh_penalty += (float(mb_pass) - 0.15) * 2.0
+    eg = val_report.get("endgame_2to3") or {}
+    eg_acc = eg.get("endgame_2to3_keep_high_acc")
+    if eg_acc is not None and float(eg_acc) < 0.90:
+        beh_penalty += (0.90 - float(eg_acc)) * 2.0
+    return val_nll + acc_penalty + beh_penalty - 0.5 * (val_top1 - baseline_top1)
 
 
 def _run_single_device(
@@ -179,12 +232,45 @@ def _run_single_device(
         play_weight=args.play_weight,
         non_level2_weight=args.non_level2_weight,
         tribute_weight=args.tribute_weight,
+        opening_single_weight=float(getattr(args, "opening_single_weight", 1.0)),
     )
     val_ds = KSCBShardDataset.from_dir(args.shard_dir, split="val")
 
+    valid_ret_arr = train_ds.returns[train_ds.return_mask > 0.5]
+    neg_ret_frac = float((valid_ret_arr < 0.0).mean()) if valid_ret_arr.size > 0 else 0.0
+    value_target_mode = (
+        "ref_distill"
+        if (args.value_coef > 0.0 and valid_ret_arr.size > 0 and neg_ret_frac < 0.05)
+        else "returns"
+    )
+    if value_target_mode == "ref_distill":
+        print(
+            f"[kscb-align:{arm_name}] one-sided train returns detected (neg_frac={neg_ret_frac:.4f}): "
+            "preserving balanced critic via ref_value distillation",
+            flush=True,
+        )
+
     payload = torch.load(args.init_checkpoint, map_location="cpu", weights_only=True)
     model = build_selector_from_checkpoint(payload, device=device)
+
+    baseline_val = evaluate_shards(model, val_ds, device=device, batch_size=args.eval_batch_size)
+    print(format_behavior_scorecard(baseline_val["behavior"], label=f"{arm_name}:raw_init"), flush=True)
+
+    soften_info = soften_policy_head(
+        model,
+        hidden_max_norm=float(getattr(args, "policy_head_hidden_max_norm", 0.0)),
+        output_scale=float(getattr(args, "policy_head_output_scale", 1.0)),
+    )
+    if soften_info["applied_hidden_scale"] != 1.0 or soften_info["applied_output_scale"] != 1.0:
+        print(f"[kscb-align:{arm_name}] softened policy_head: {json.dumps(soften_info)}", flush=True)
+
+    # Anchor ref_model to the softened init policy so ref-KL never drags logits back to collapsed magnitudes.
     ref_model = build_selector_from_checkpoint(payload, device=device).eval()
+    soften_policy_head(
+        ref_model,
+        hidden_max_norm=float(getattr(args, "policy_head_hidden_max_norm", 0.0)),
+        output_scale=float(getattr(args, "policy_head_output_scale", 1.0)),
+    )
     for p in ref_model.parameters():
         p.requires_grad_(False)
 
@@ -195,10 +281,9 @@ def _run_single_device(
         optimizer, T_max=total_steps, eta_min=args.lr * args.min_lr_ratio
     )
 
-    baseline_val = evaluate_shards(model, val_ds, device=device, batch_size=args.eval_batch_size)
     print(
         f"[kscb-align:{arm_name}] dev={device} lr={args.lr} ref_kl={args.ref_kl_coef} smooth={args.label_smoothing} "
-        f"train={len(train_ds)} val={len(val_ds)} "
+        f"logit_l2={getattr(args, 'logit_l2_coef', 0.0)} train={len(train_ds)} val={len(val_ds)} "
         f"base_top1={baseline_val['overall']['top1']} base_nll={baseline_val['overall']['mean_nll']} "
         f"base_bomb={baseline_val['slices']['bomb'].get('top1')}",
         flush=True,
@@ -245,21 +330,35 @@ def _run_single_device(
             ce_loss = (row_nll * w).sum() / w.sum().clamp_min(1e-8)
 
             kl_loss = logits.new_zeros(())
-            if args.ref_kl_coef > 0.0:
+            ref_logits = None
+            ref_values = None
+            if args.ref_kl_coef > 0.0 or (args.value_coef > 0.0 and value_target_mode == "ref_distill"):
                 with torch.no_grad():
-                    ref_logits, _ = ref_model(s, c, m, h)
-                    ref_scaled = ref_logits / float(args.ref_kl_temperature)
-                    ref_lp = F.log_softmax(ref_scaled.masked_fill(m <= 0, mask_value), dim=-1)
+                    ref_logits, ref_values = ref_model(s, c, m, h)
+            if args.ref_kl_coef > 0.0 and ref_logits is not None:
+                ref_scaled = ref_logits / float(args.ref_kl_temperature)
+                ref_lp = F.log_softmax(ref_scaled.masked_fill(m <= 0, mask_value), dim=-1)
                 pi_probs = log_probs.exp() * valid
                 kl_terms = torch.where(m > 0, pi_probs * (log_probs - ref_lp), logits.new_zeros(()))
                 kl_loss = kl_terms.sum(dim=-1).mean()
 
             val_loss = logits.new_zeros(())
-            if args.value_coef > 0.0 and float(ret_m.sum().item()) > 0.0:
-                sq = 0.5 * (values - ret).square()
-                val_loss = (sq * ret_m).sum() / ret_m.sum().clamp_min(1.0)
+            if args.value_coef > 0.0:
+                if value_target_mode == "ref_distill" and ref_values is not None:
+                    val_loss = 0.5 * (values - ref_values).square().mean()
+                elif float(ret_m.sum().item()) > 0.0:
+                    sq = 0.5 * (values - ret).square()
+                    val_loss = (sq * ret_m).sum() / ret_m.sum().clamp_min(1.0)
 
-            loss = ce_loss + float(args.ref_kl_coef) * kl_loss + float(args.value_coef) * val_loss
+            logit_l2_coef = float(getattr(args, "logit_l2_coef", 0.0))
+            logit_l2 = compute_logit_l2_loss(logits, m) if logit_l2_coef > 0.0 else logits.new_zeros(())
+
+            loss = (
+                ce_loss
+                + float(args.ref_kl_coef) * kl_loss
+                + float(args.value_coef) * val_loss
+                + logit_l2_coef * logit_l2
+            )
             if not bool(torch.isfinite(loss)):
                 ep_skipped += 1
                 continue
@@ -337,6 +436,7 @@ def _run_single_device(
             f"val_ev={val_report['value'].get('ev')} vram={peak_vram}MB best={is_best}",
             flush=True,
         )
+        print(format_behavior_scorecard(val_report["behavior"], label=f"{arm_name}:ep{epoch}"), flush=True)
 
     torch.save(
         build_selector_checkpoint_payload(
@@ -359,9 +459,16 @@ def _run_single_device(
             "ref_kl_temperature": args.ref_kl_temperature,
             "label_smoothing": args.label_smoothing,
             "value_coef": args.value_coef,
+            "value_target_mode": value_target_mode,
+            "bomb_weight": args.bomb_weight,
+            "opening_single_weight": float(getattr(args, "opening_single_weight", 1.0)),
+            "logit_l2_coef": float(getattr(args, "logit_l2_coef", 0.0)),
+            "policy_head_hidden_max_norm": float(getattr(args, "policy_head_hidden_max_norm", 0.0)),
+            "policy_head_output_scale": float(getattr(args, "policy_head_output_scale", 1.0)),
             "batch_size": args.batch_size,
             "epochs": args.epochs,
         },
+        "policy_head_soften": soften_info,
         "train_rows": len(train_ds),
         "val_rows": len(val_ds),
         "best_epoch": best_epoch,
@@ -481,6 +588,8 @@ def run_alignment(args: argparse.Namespace) -> dict[str, Any]:
         f"bomb_top1={winner['best_val']['slices']['bomb'].get('top1')} elapsed={combined['elapsed_sec']}s",
         flush=True,
     )
+    print(format_behavior_scorecard(winner["baseline_val"]["behavior"], label="BEFORE_RAW_INIT"), flush=True)
+    print(format_behavior_scorecard(winner["best_val"]["behavior"], label="AFTER_BEST_ALIGNED"), flush=True)
     return combined
 
 
@@ -507,6 +616,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--play-weight", type=float, default=1.25)
     p.add_argument("--non-level2-weight", type=float, default=1.20)
     p.add_argument("--tribute-weight", type=float, default=1.20)
+    p.add_argument(
+        "--opening-single-weight",
+        type=float,
+        default=1.0,
+        help="Optional CE downweight (<1.0) on opening-lead Single targets when a non-Single combo exists, mitigating 1-slot vs multi-combo argmax collapse.",
+    )
+    p.add_argument("--logit-l2-coef", type=float, default=0.0, help="Centered logit L2 z-loss to prevent logit explosion.")
+    p.add_argument("--policy-head-hidden-max-norm", type=float, default=0.0, help="If >0, shrink policy_head[0].weight norm down to this cap at init.")
+    p.add_argument("--policy-head-output-scale", type=float, default=1.0, help="Multiply policy_head[-1] weight+bias by this factor at init (preserves argmax).")
     p.add_argument("--seed", type=int, default=2026)
     return p
 

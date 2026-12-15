@@ -229,6 +229,10 @@ def main():
         "--play-weight", str(acfg["play_weight"]),
         "--non-level2-weight", str(acfg["non_level2_weight"]),
         "--tribute-weight", str(acfg["tribute_weight"]),
+        "--opening-single-weight", str(acfg.get("opening_single_weight", 1.0)),
+        "--logit-l2-coef", str(acfg.get("logit_l2_coef", 0.0)),
+        "--policy-head-hidden-max-norm", str(acfg.get("policy_head_hidden_max_norm", 0.0)),
+        "--policy-head-output-scale", str(acfg.get("policy_head_output_scale", 1.0)),
         "--seed", str(acfg["seed"]),
     ]
     command(args, env=env, cwd=root, log_name="align.log")
@@ -237,7 +241,13 @@ def main():
     write(WORK / "delivery.json", delivery)
     write(aligned_out / "delivery.json", delivery)
     shutil.rmtree(WORK / "payload", ignore_errors=True)
-    note("align_complete", best_epoch=report["best_epoch"], best_val=report["best_val"]["overall"])
+    note(
+        "align_complete",
+        best_epoch=report["best_epoch"],
+        best_val=report["best_val"]["overall"],
+        baseline_behavior=report["baseline_val"].get("behavior"),
+        best_behavior=report["best_val"].get("behavior"),
+    )
 
 
 if __name__ == "__main__":

@@ -195,8 +195,10 @@ def _rlcard_sources(root):
 
 
 def _default_checkpoint():
-    candidates = sorted(Path(tempfile.gettempdir()).glob(
-        "danks-weights-review-*/top10_selector_v3_online.pt"))
+    local_ckpt = PROJECT_ROOT / "checkpoints/top10_selector_v3_online.pt"
+    candidates = ([local_ckpt] if local_ckpt.is_file() else []) + sorted(
+        Path(tempfile.gettempdir()).glob("danks-weights-review-*/top10_selector_v3_online.pt")
+    )
     for path in candidates:
         if _sha256_file(_no_links(path)) == WEIGHT_HASHES["danks"]:
             return path
@@ -243,7 +245,8 @@ def _render_template(template, payload_sha, manifest_sha):
 def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
           rlcard_root=None, fabledan_root=None, danks_checkpoint=None, template=None,
           profile="round_robin", danks_pro_config=None, candidate_checkpoint=None,
-          candidate_label=None, tribute_eval_config=None):
+          candidate_label=None, tribute_eval_config=None, cloud_candidate=False,
+          mode="full", extra_dataset_sources=(), extra_kernel_sources=()):
     """Write output/{dataset,kernel}, returning identities and relative config.
 
     danks_root may be the repository, its versions/v3 directory, or the V3
@@ -252,6 +255,8 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
     """
     if profile not in ("round_robin", "phase1", "phase2_eval"):
         raise ValueError("profile must be 'round_robin', 'phase1', or 'phase2_eval'")
+    if mode not in ("full", "fast"):
+        raise ValueError("mode must be 'full' or 'fast'")
     if not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,49}", owner) is None:
         raise ValueError("owner must be one Kaggle account name")
     danks_root = _no_links(danks_root or PROJECT_ROOT).resolve(strict=True)
@@ -263,7 +268,7 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
     is_pro_profile = profile in ("phase1", "phase2_eval")
     candidate_path = None
     candidate_sha = None
-    if profile == "phase2_eval":
+    if profile == "phase2_eval" and not cloud_candidate:
         if not candidate_checkpoint:
             raise ValueError("candidate_checkpoint is required for profile 'phase2_eval'")
         candidate_path = _no_links(candidate_checkpoint).resolve(strict=True)
@@ -338,7 +343,7 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
         if _sha256_file(path) != expected_weight_hashes[name]:
             raise ValueError(f"{name} checkpoint SHA256 mismatch")
         add(relative, path)
-    if profile == "phase2_eval":
+    if profile == "phase2_eval" and not cloud_candidate:
         assert candidate_path is not None and candidate_sha is not None
         weights["danks_p2"] = ("weights/danks_p2_candidate.pt", candidate_path)
         expected_weight_hashes["danks_p2"] = candidate_sha
@@ -373,19 +378,32 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
         if danks_pro_config is not None:
             pro_cfg.update(danks_pro_config)
         pro_cfg = validate_danks_pro_config(pro_cfg)
-        tribute_cfg = dict(PHASE2_TRIBUTE_EVAL_CONFIG)
+        tribute_cfg = dict(PHASE2_TRIBUTE_EVAL_FAST_CONFIG if mode == "fast" else PHASE2_TRIBUTE_EVAL_CONFIG)
         if tribute_eval_config is not None:
             tribute_cfg.update(tribute_eval_config)
         weight_cfg = {name: {"path": entry[0], "sha256": expected_weight_hashes[name]} for name, entry in weights.items()}
-        assert candidate_path is not None
-        weight_cfg["danks_p2"]["label"] = str(candidate_label or f"{candidate_path.parent.name}/{candidate_path.name}")
+        if cloud_candidate:
+            weight_cfg["danks_p2"] = {
+                "path": "__CLOUD_DISCOVER__",
+                "sha256": "__CLOUD_DISCOVER__",
+                "label": str(candidate_label or "cloud_candidate"),
+            }
+        else:
+            assert candidate_path is not None
+            weight_cfg["danks_p2"]["label"] = str(candidate_label or f"{candidate_path.parent.name}/{candidate_path.name}")
+        eval_seeds = [20261119, 20261120] if mode == "fast" else list(range(20261119, 20261129))
+        eval_comparisons = (
+            [["danks_p2", "danks_pro"], ["danks_p2", "danzero"]]
+            if mode == "fast"
+            else [["danks_p2", "danks_pro"], ["danks_p2", "fabledan"], ["danks_p2", "danzero"]]
+        )
         config = {
             "schema": PHASE2_EVAL_SCHEMA,
             "sources": {name: "upstream/" + name for name in ("danks", "v3pro", "guandan", "arena", "rlcard", "fabledan")},
             "weights": weight_cfg,
-            "seeds": list(range(20261119, 20261129)), "levels": list("23456789TJQKA"),
+            "seeds": eval_seeds, "levels": list("23456789TJQKA"),
             "first_seats": list(range(4)),
-            "comparisons": [["danks_p2", "danks_pro"], ["danks_p2", "fabledan"], ["danks_p2", "danzero"]],
+            "comparisons": eval_comparisons,
             "max_steps": 1000, "max_partitions": 8,
             "danks_pro": pro_cfg,
             "tribute_eval": tribute_cfg,
@@ -474,11 +492,13 @@ def build(output, *, owner="hachiko123", danks_root=None, arena_root=None,
         "isPrivate": True, "licenses": [{"name": "other"}],
         "description": "Private inference sources and pinned checkpoints; individual licenses are in payload licenses/.",
     }
+    ds_sources = [dataset_id] + [s for s in extra_dataset_sources if s and s != dataset_id]
+    k_sources = [s for s in extra_kernel_sources if s]
     kernel_metadata = {
         "id": kernel_id, "title": kernel_title,
         "code_file": "cpu_evaluation.py", "language": "python", "kernel_type": "script",
         "is_private": True, "enable_gpu": False, "enable_tpu": False, "enable_internet": True,
-        "dataset_sources": [dataset_id], "competition_sources": [], "kernel_sources": [],
+        "dataset_sources": ds_sources, "competition_sources": [], "kernel_sources": k_sources,
     }
     (dataset / "dataset-metadata.json").write_bytes(_json_bytes(dataset_metadata))
     (kernel / "kernel-metadata.json").write_bytes(_json_bytes(kernel_metadata))
@@ -493,9 +513,22 @@ def build_phase1(output, **kwargs):
     return build(output, profile="phase1", **kwargs)
 
 
-def build_phase2_eval(output, *, candidate_checkpoint, **kwargs):
+PHASE2_TRIBUTE_EVAL_FAST_CONFIG = {
+    "num_seeds": 3,
+    "rounds_per_segment": 3,
+    "max_hours": 0.75,
+}
+
+
+def build_phase2_eval(output, *, candidate_checkpoint=None, cloud_candidate=False, **kwargs):
     """Build the 0-GPU Phase 2 candidate formal CPU evaluation bundle (single-deal + tribute)."""
-    return build(output, profile="phase2_eval", candidate_checkpoint=candidate_checkpoint, **kwargs)
+    return build(
+        output,
+        profile="phase2_eval",
+        candidate_checkpoint=candidate_checkpoint,
+        cloud_candidate=cloud_candidate,
+        **kwargs,
+    )
 
 
 PHASE2_GPU_PROBE_TRAIN_CONFIG = {
@@ -542,22 +575,80 @@ PHASE2_GPU_PROBE_TRAIN_CONFIG = {
 
 PHASE2_GPU_FULL_TRAIN_CONFIG = {
     **PHASE2_GPU_PROBE_TRAIN_CONFIG,
-    "min_update_steps": 8192,
-    "entropy_coef": 0.015,
-    "kscb_aux_coef": 0.04,
+    "min_update_steps": 6144,
+    "entropy_coef": 0.013,
+    "ref_kl_coef": 0.004,
+    "ref_kl_temperature": 1.5,
+    "ref_kl_use_init": True,
+    "ref_kl_anneal_updates": 200,
+    "ref_kl_min_coef": 0.0005,
+    "logit_l2_coef": 2.0e-4,
+    "tactical_bomb_share": 0.05,
+    "kscb_aux_coef": 0.03,
     "kscb_aux_steps": 2,
-    "critic_warmup_updates": 6,
+    "kscb_bomb_weight": 1.20,
+    "kscb_lead_weight": 1.25,
+    "kscb_play_weight": 1.0,
+    "kscb_opening_single_weight": 0.40,
+    "stochastic_league_opponents": True,
+    "self_play_prob": 0.35,
+    "anchor_prob": 0.15,
+    "aligned_anchor_prob": 0.15,
+    "historical_prob": 0.25,
+    "retrieval_prob": 0.10,
+    "critic_warmup_updates": 4,
     "critic_replay_capacity": 65536,
     "critic_replay_samples": 16384,
     "critic_replay_epochs": 2,
     "critic_replay_batch_size": 1024,
     "league_add_every": 15,
-    "save_every_updates": 8,
-    "keep_snapshots": 4,
-    "max_updates": 1000,
+    "save_every_updates": 25,
+    "keep_snapshots": 6,
+    "max_updates": 350,
     "max_hours": 10.5,
     "use_aligned_init": True,
     "use_kscb_anchor": True,
+}
+
+PHASE2_GPU_FAST_TRAIN_CONFIG = {
+    **PHASE2_GPU_FULL_TRAIN_CONFIG,
+    "min_update_steps": 4096,
+    "entropy_coef": 0.020,
+    "ref_kl_coef": 0.005,
+    "ref_kl_anneal_updates": 60,
+    "critic_warmup_updates": 4,
+    "critic_replay_capacity": 32768,
+    "critic_replay_samples": 8192,
+    "min_best_anchor_games": 40,
+    "league_add_every": 10,
+    "save_every_updates": 10,
+    "keep_snapshots": 4,
+    "max_updates": 80,
+    "max_hours": 3.5,
+}
+
+PHASE2_GPU_V4_TRAIN_CONFIG = {
+    **PHASE2_GPU_FULL_TRAIN_CONFIG,
+    "entropy_coef": 0.012,
+    "entropy_min_coef": 0.004,
+    "entropy_anneal_updates": 300,
+    "rollout_temp": 1.0,
+    "rollout_min_temp": 0.85,
+    "rollout_temp_anneal_updates": 300,
+    "logit_l2_coef": 5.0e-5,
+    "kscb_label_smoothing": 0.01,
+    "first_place_bonus": 0.25,
+    "last_place_penalty": 0.25,
+    "double_down_scale": 1.20,
+    "double_up_scale": 1.07,
+    "tactical_bomb_share": 0.05,
+    "tactical_must_block_share": 0.10,
+    "self_play_prob": 0.30,
+    "anchor_prob": 0.15,
+    "aligned_anchor_prob": 0.15,
+    "historical_prob": 0.20,
+    "retrieval_prob": 0.10,
+    "aggressive_retrieval_prob": 0.10,
 }
 
 KSCB_EXTRACT_CONFIG = {
@@ -571,7 +662,15 @@ KSCB_EXTRACT_CONFIG = {
     "retrieval_budget_sec": 1.0,
     "max_partitions": 8,
     "keep_trivial": False,
+    "quality_filter": "winner_clean",
     "max_hours": 8.0,
+}
+
+KSCB_EXTRACT_FAST_CONFIG = {
+    **KSCB_EXTRACT_CONFIG,
+    "max_train_decisions": 40000,
+    "max_val_decisions": 6000,
+    "max_hours": 3.0,
 }
 
 PHASE2_GPU_ALIGN_CONFIG = {
@@ -579,19 +678,36 @@ PHASE2_GPU_ALIGN_CONFIG = {
     "epochs": 6,
     "batch_size": 1024,
     "eval_batch_size": 1024,
-    "lr": 3.0e-5,
+    "lr": 6.0e-5,
     "min_lr_ratio": 0.1,
     "weight_decay": 1.0e-4,
     "label_smoothing": 0.05,
-    "ref_kl_coef": 0.02,
+    "ref_kl_coef": 0.0,
     "ref_kl_temperature": 1.5,
     "value_coef": 0.20,
-    "bomb_weight": 2.0,
-    "lead_weight": 1.5,
-    "play_weight": 1.25,
+    "bomb_weight": 1.35,
+    "lead_weight": 1.25,
+    "play_weight": 1.0,
     "non_level2_weight": 1.20,
     "tribute_weight": 1.20,
+    "opening_single_weight": 0.40,
+    "logit_l2_coef": 2.0e-4,
+    "policy_head_hidden_max_norm": 25.0,
+    "policy_head_output_scale": 0.5,
     "seed": 2026,
+}
+
+PHASE2_GPU_ALIGN_FAST_CONFIG = {
+    **PHASE2_GPU_ALIGN_CONFIG,
+    "batch_size": 512,
+}
+
+PHASE2_GPU_V4_ALIGN_CONFIG = {
+    **PHASE2_GPU_ALIGN_CONFIG,
+    "label_smoothing": 0.01,
+    "logit_l2_coef": 5.0e-5,
+    "policy_head_hidden_max_norm": 35.0,
+    "policy_head_output_scale": 0.65,
 }
 
 
@@ -645,8 +761,14 @@ def _write_bound_bundle(output, *, files, config, template, dataset_id_prefix, d
 
     payload_sha = _sha256_file(archive)
     suffix = payload_sha[:16]
-    dataset_id = f"{owner}/{dataset_id_prefix}-{suffix}"
-    kernel_id = f"{owner}/{kernel_id_prefix}-{suffix}"
+    dataset_slug = f"{dataset_id_prefix}-{suffix}"
+    kernel_slug = f"{kernel_id_prefix}-{suffix}"
+    if not (6 <= len(dataset_slug) <= 50):
+        raise ValueError(f"Kaggle dataset slug length must be 6..50, got {len(dataset_slug)}: {dataset_slug}")
+    if not (6 <= len(kernel_slug) <= 50):
+        raise ValueError(f"Kaggle kernel slug length must be 6..50, got {len(kernel_slug)}: {kernel_slug}")
+    dataset_id = f"{owner}/{dataset_slug}"
+    kernel_id = f"{owner}/{kernel_slug}"
     dataset_metadata = {
         "id": dataset_id,
         "title": f"{dataset_title_prefix} {suffix}",
@@ -693,8 +815,11 @@ def build_kscb_extract(
     kscb_dataset=None,
     template=None,
     extract_config=None,
+    mode="full",
 ):
     """Build a private Kaggle 0-GPU CPU payload & kernel bundle for KSCB shard extraction."""
+    if mode not in ("full", "fast"):
+        raise ValueError("mode must be 'full' or 'fast'")
     if not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,49}", owner) is None:
         raise ValueError("owner must be one Kaggle account name")
     danks_root = _no_links(danks_root or PROJECT_ROOT).resolve(strict=True)
@@ -729,7 +854,7 @@ def build_kscb_extract(
     # Use non-.gz suffix so Kaggle dataset extraction does not auto-gunzip and break SHA-256 verification.
     add("datasets/guandan_matches.kscb_gz", kscb_path)
 
-    ecfg = dict(KSCB_EXTRACT_CONFIG)
+    ecfg = dict(KSCB_EXTRACT_FAST_CONFIG if mode == "fast" else KSCB_EXTRACT_CONFIG)
     if extract_config:
         ecfg.update(extract_config)
     config = {
@@ -743,11 +868,11 @@ def build_kscb_extract(
         files=files,
         config=config,
         template=template,
-        dataset_id_prefix="danks-phase2-kscb-extract-payload",
-        dataset_title_prefix="DanKS Phase2 KSCB Extract Payload",
+        dataset_id_prefix="danks-p2-kscb-fast-payload" if mode == "fast" else "danks-phase2-kscb-extract-payload",
+        dataset_title_prefix="DanKS P2 KSCB Fast Payload" if mode == "fast" else "DanKS Phase2 KSCB Extract Payload",
         dataset_desc="Private 0-GPU KSCB shard extraction sources and pinned human dataset.",
-        kernel_id_prefix="danks-phase2-kscb-extract",
-        kernel_title_prefix="DanKS Phase2 KSCB Extract",
+        kernel_id_prefix="danks-p2-kscb-fast" if mode == "fast" else "danks-phase2-kscb-extract",
+        kernel_title_prefix="DanKS P2 KSCB Fast" if mode == "fast" else "DanKS Phase2 KSCB Extract",
         code_file="cpu_kscb_extract.py",
         owner=owner,
         enable_gpu=False,
@@ -762,10 +887,13 @@ def build_phase2_align(
     danks_checkpoint=None,
     template=None,
     align_config=None,
+    mode="full",
     extra_dataset_sources=(),
     extra_kernel_sources=(),
 ):
     """Build a private Kaggle T4x2 GPU payload & kernel bundle for Stage 2A KSCB alignment."""
+    if mode not in ("full", "fast", "v4"):
+        raise ValueError("mode must be 'full', 'fast', or 'v4'")
     if not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,49}", owner) is None:
         raise ValueError("owner must be one Kaggle account name")
     danks_root = _no_links(danks_root or PROJECT_ROOT).resolve(strict=True)
@@ -805,7 +933,12 @@ def build_phase2_align(
                 if path.is_file() and _license_file(path.name):
                     add("licenses/" + label + "/" + prefix + relative, path)
 
-    acfg = dict(PHASE2_GPU_ALIGN_CONFIG)
+    if mode == "v4":
+        acfg = dict(PHASE2_GPU_V4_ALIGN_CONFIG)
+    elif mode == "fast":
+        acfg = dict(PHASE2_GPU_ALIGN_FAST_CONFIG)
+    else:
+        acfg = dict(PHASE2_GPU_ALIGN_CONFIG)
     if align_config:
         acfg.update(align_config)
     config = {
@@ -819,11 +952,11 @@ def build_phase2_align(
         files=files,
         config=config,
         template=template,
-        dataset_id_prefix="danks-phase2-gpu-align-payload",
-        dataset_title_prefix="DanKS Phase2 GPU Align Payload",
+        dataset_id_prefix="danks-p2-align-fast-payload" if mode == "fast" else "danks-phase2-gpu-align-payload",
+        dataset_title_prefix="DanKS P2 Align Fast Payload" if mode == "fast" else "DanKS Phase2 GPU Align Payload",
         dataset_desc="Private Stage 2A T4x2 KSCB calibration sources and pinned v0.1.1 checkpoint.",
-        kernel_id_prefix="danks-phase2-gpu-align",
-        kernel_title_prefix="DanKS Phase2 GPU Align",
+        kernel_id_prefix="danks-p2-align-fast" if mode == "fast" else "danks-phase2-gpu-align",
+        kernel_title_prefix="DanKS P2 Align Fast" if mode == "fast" else "DanKS Phase2 GPU Align",
         code_file="gpu_phase2_align.py",
         owner=owner,
         enable_gpu=True,
@@ -838,15 +971,16 @@ def build_phase2_train(
     owner="hachiko123",
     danks_root=None,
     danks_checkpoint=None,
+    aligned_init_checkpoint=None,
     template=None,
     train_config=None,
     mode="full",
     extra_dataset_sources=(),
     extra_kernel_sources=(),
 ):
-    """Build a private Kaggle T4x2 GPU training/probe payload & kernel bundle."""
-    if mode not in ("probe", "full"):
-        raise ValueError("mode must be 'probe' or 'full'")
+    """Build a private Kaggle T4x2 GPU training/probe/fast payload & kernel bundle."""
+    if mode not in ("probe", "fast", "full", "v4"):
+        raise ValueError("mode must be 'probe', 'fast', 'full', or 'v4'")
     if not isinstance(owner, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,49}", owner) is None:
         raise ValueError("owner must be one Kaggle account name")
     danks_root = _no_links(danks_root or PROJECT_ROOT).resolve(strict=True)
@@ -879,6 +1013,13 @@ def build_phase2_train(
         if Path(relative).suffix == ".py":
             add("upstream/guandan/guandan/" + relative, path)
     add("weights/top10_selector_v3_online.pt", checkpoint)
+    weights_meta = {"danks": {"path": "weights/top10_selector_v3_online.pt", "sha256": WEIGHT_HASHES["danks"]}}
+    if aligned_init_checkpoint:
+        aligned_path = _no_links(aligned_init_checkpoint).resolve(strict=True)
+        if not aligned_path.is_file() or not stat.S_ISREG(aligned_path.stat().st_mode):
+            raise FileNotFoundError(f"Missing regular aligned_init checkpoint: {aligned_path}")
+        add("weights/best_aligned.pt", aligned_path)
+        weights_meta["aligned_init"] = {"path": "weights/best_aligned.pt", "sha256": _sha256_file(aligned_path)}
 
     for label, root in (("danks", danks_root), ("danks-train", _weight_license_root(checkpoint))):
         v3 = root / "versions/v3"
@@ -889,13 +1030,24 @@ def build_phase2_train(
                 if path.is_file() and _license_file(path.name):
                     add("licenses/" + label + "/" + prefix + relative, path)
 
-    tcfg = dict(PHASE2_GPU_FULL_TRAIN_CONFIG if mode == "full" else PHASE2_GPU_PROBE_TRAIN_CONFIG)
+    if mode == "v4":
+        tcfg = dict(PHASE2_GPU_V4_TRAIN_CONFIG)
+        k_prefix, k_title = "danks-phase2-v4-train", "DanKS Phase2 V4 Train"
+    elif mode == "full":
+        tcfg = dict(PHASE2_GPU_FULL_TRAIN_CONFIG)
+        k_prefix, k_title = "danks-phase2-gpu-train", "DanKS Phase2 GPU Train"
+    elif mode == "fast":
+        tcfg = dict(PHASE2_GPU_FAST_TRAIN_CONFIG)
+        k_prefix, k_title = "danks-phase2-gpu-fast", "DanKS Phase2 GPU Fast"
+    else:
+        tcfg = dict(PHASE2_GPU_PROBE_TRAIN_CONFIG)
+        k_prefix, k_title = "danks-phase2-gpu-probe", "DanKS Phase2 GPU Probe"
     if train_config:
         tcfg.update(train_config)
     config = {
         "schema": "danks_gpu_phase2_train_v1",
         "sources": {"danks": "upstream/danks", "guandan": "upstream/guandan"},
-        "weights": {"danks": {"path": "weights/top10_selector_v3_online.pt", "sha256": WEIGHT_HASHES["danks"]}},
+        "weights": weights_meta,
         "train": tcfg,
     }
     return _write_bound_bundle(
@@ -906,8 +1058,8 @@ def build_phase2_train(
         dataset_id_prefix="danks-phase2-gpu-train-payload",
         dataset_title_prefix="DanKS Phase2 GPU Train Payload",
         dataset_desc="Private Phase 2 Dual-GPU PPO training sources and pinned v0.1.1 anchor checkpoint.",
-        kernel_id_prefix="danks-phase2-gpu-train" if mode == "full" else "danks-phase2-gpu-probe",
-        kernel_title_prefix="DanKS Phase2 GPU Train" if mode == "full" else "DanKS Phase2 GPU Probe",
+        kernel_id_prefix=k_prefix,
+        kernel_title_prefix=k_title,
         code_file="gpu_phase2_train.py",
         owner=owner,
         enable_gpu=True,
@@ -1030,10 +1182,11 @@ def main():
         choices=("round_robin", "phase1", "phase2_eval", "kscb_extract", "phase2_align", "phase2_train"),
         default="round_robin",
     )
-    parser.add_argument("--mode", choices=("probe", "full"), default="full")
+    parser.add_argument("--mode", choices=("probe", "fast", "full"), default="full")
     parser.add_argument("--kscb-dataset", default=None)
     parser.add_argument("--candidate-checkpoint", default=None)
     parser.add_argument("--candidate-label", default=None)
+    parser.add_argument("--cloud-candidate", action="store_true", help="Discover candidate .pt from attached Kaggle kernel_sources instead of bundling locally.")
     parser.add_argument("--extra-dataset-source", action="append", default=[])
     parser.add_argument("--extra-kernel-source", action="append", default=[])
     for name in ("danks-root", "arena-root", "rlcard-root", "fabledan-root", "danks-checkpoint", "template"):
@@ -1047,6 +1200,7 @@ def main():
             danks_root=args["danks_root"],
             kscb_dataset=args["kscb_dataset"],
             template=args["template"],
+            mode="fast" if args["mode"] == "fast" else "full",
         )
     elif profile == "phase2_align":
         out = build_phase2_align(
@@ -1055,6 +1209,7 @@ def main():
             danks_root=args["danks_root"],
             danks_checkpoint=args["danks_checkpoint"],
             template=args["template"],
+            mode="fast" if args["mode"] == "fast" else "full",
             extra_dataset_sources=args["extra_dataset_source"],
             extra_kernel_sources=args["extra_kernel_source"],
         )
@@ -1075,9 +1230,12 @@ def main():
             for k in (
                 "output", "owner", "profile", "danks_root", "arena_root",
                 "rlcard_root", "fabledan_root", "danks_checkpoint", "template",
-                "candidate_checkpoint", "candidate_label",
+                "candidate_checkpoint", "candidate_label", "cloud_candidate",
             )
         }
+        build_args["mode"] = "fast" if args["mode"] == "fast" else "full"
+        build_args["extra_dataset_sources"] = args["extra_dataset_source"]
+        build_args["extra_kernel_sources"] = args["extra_kernel_source"]
         out = build(**build_args)
     print(json.dumps(out, ensure_ascii=False, sort_keys=True, indent=2))
 

@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 
 from DanKS.retrieval.budget import RetrievalBudget
+from DanKS.retrieval.cards import card_rank, heart_level_card, rank_strength
 from DanKS.retrieval.ranker import StructuralCandidateRanker
 from DanKS.retrieval.rules import is_bomb_kind, normalize_kind
 from DanKS.retrieval.scoring import BREAK_PENALTY_PROFILES, ScoreWeights
@@ -37,12 +38,18 @@ from DanKS.training.kscb_replay import (
     sha256_file,
 )
 from DanKS.training.schema import (
+    ACTION_KINDS,
+    ACTION_KIND_DIM,
     CANDIDATE_DIM,
+    CARD_DIM,
     FEATURE_VERSION,
     HISTORY_EVENT_DIM,
     HISTORY_LENGTH,
     STATE_DIM,
+    STATE_PUBLIC_COUNTS_OFFSET,
+    STATE_TRICK_KIND_OFFSET,
     TOPK,
+    TRICK_KINDS,
 )
 
 
@@ -101,7 +108,20 @@ def _safe_fp16(arr: np.ndarray) -> np.ndarray:
     return np.clip(arr32, -65000.0, 65000.0).astype(np.float16)
 
 
-def _match_human_slot(ranked: list[Any], human_action: Any) -> int | None:
+def _structural_match_key(action: Any, wild_card: str | None) -> tuple[Any, ...]:
+    kind = normalize_kind(action.kind)
+    if kind == "PASS":
+        return ("PASS",)
+    wild_used = sum(1 for c in action.cards if c == wild_card) if wild_card else 0
+    if kind == "TriplePlus":
+        kicker = StructuralCandidateRanker._natural_triple_plus_kicker_rank(action, wild_card)
+        if kicker is None:
+            kicker = ",".join(sorted(card_rank(c) for c in action.cards))
+        return (kind, action.rank, len(action.cards), kicker, wild_used)
+    return (kind, action.rank, len(action.cards), wild_used)
+
+
+def _match_human_slot(ranked: list[Any], human_action: Any, *, cur_rank: str | None = None) -> int | None:
     for idx, item in enumerate(ranked):
         if item.action.index == human_action.index:
             return idx
@@ -110,20 +130,95 @@ def _match_human_slot(ranked: list[Any], human_action: Any) -> int | None:
     for idx, item in enumerate(ranked):
         if normalize_kind(item.action.kind) == h_kind and tuple(sorted(item.action.cards)) == h_cards:
             return idx
+    # Structural equivalence fallback (e.g., suit-deduped Pair/Triple/Straight with same wild count).
+    wild_card = heart_level_card(cur_rank) if cur_rank else None
+    h_skey = _structural_match_key(human_action, wild_card)
+    for idx, item in enumerate(ranked):
+        if _structural_match_key(item.action, wild_card) == h_skey:
+            return idx
+    return None
+
+
+def _train_quality_reject_reason(dec: Any) -> str | None:
+    """Filter losing-team and glaringly bad human decisions on the train split."""
+    if not dec.value_valid or dec.value_target is None or float(dec.value_target) <= 0.0:
+        return "loser"
+    h_action = dec.human_action
+    h_kind = normalize_kind(h_action.kind)
+    hand_len = len(dec.hand)
+    is_finish = h_kind != "PASS" and len(h_action.cards) >= hand_len
+    if is_finish:
+        return None
+    ctx = dec.context
+    is_lead = normalize_kind(ctx.current_kind) == "Lead"
+    opp_counts = [int(ctx.public_counts[rel]) for rel in (1, 3) if int(ctx.public_counts[rel]) > 0]
+    min_opp = min(opp_counts) if opp_counts else 0
+
+    # 1. Bad non-finish teammate overcall when PASS is legal:
+    #    Drop bombing partner, stepping on a short partner (<=8 cards), or topping
+    #    partner's high control card (>0.72). KEEP winning-team smooth 顺牌 plays
+    #    when partner still has >=10 cards and leads a small card (<=0.45), or when
+    #    the actor is racing clearly ahead on a non-high partner card.
+    partner_seat = (int(ctx.my_seat) + 2) % 4
+    if (
+        not is_lead
+        and ctx.last_player is not None
+        and int(ctx.last_player) == partner_seat
+        and h_kind != "PASS"
+        and any(normalize_kind(a.kind) == "PASS" for a in dec.legal_actions)
+    ):
+        partner_cards = int(ctx.public_counts[2])
+        cur_kind = normalize_kind(ctx.current_kind)
+        if is_bomb_kind(cur_kind):
+            trick_strength = 1.0
+        elif ctx.current_rank:
+            trick_strength = rank_strength(ctx.current_rank, dec.level, ctx.remaining_detail)
+        else:
+            trick_strength = 0.5
+        keep_smooth_follow = (
+            not is_bomb_kind(h_kind)
+            and (
+                (partner_cards >= 10 and trick_strength <= 0.45)
+                or (partner_cards >= 10 and hand_len <= partner_cards - 4 and hand_len <= 10 and trick_strength <= 0.72)
+                or (partner_cards == 9 and hand_len <= partner_cards - 3 and trick_strength <= 0.45)
+            )
+        )
+        if not keep_smooth_follow:
+            return "partner_oc"
+
+    # 2. Feeding a low/mid single on free lead when an opponent has 1 card left and combos exist.
+    if is_lead and min_opp == 1 and h_kind == "Single":
+        has_non_single = any(normalize_kind(a.kind) not in ("PASS", "Single") for a in dec.legal_actions)
+        if has_non_single:
+            strength = rank_strength(h_action.rank, dec.level) if h_action.rank else 0.0
+            if strength < 0.78:
+                return "opp1_single"
+
+    # 3. Unpressured early bomb (hand >= 18, min_opp >= 12, non-finishing).
+    if is_bomb_kind(h_kind) and hand_len >= 18 and min_opp >= 12:
+        return "early_bomb"
+
     return None
 
 
 # Worker-local singleton ranker for ProcessPoolExecutor
 _WORKER_RANKER: StructuralCandidateRanker | None = None
 _WORKER_SKIP_TRIVIAL: bool = True
+_WORKER_QUALITY_FILTER: str = "none"
 
 
-def _init_extract_worker(budget_sec: float, max_partitions: int, skip_trivial: bool) -> None:
-    global _WORKER_RANKER, _WORKER_SKIP_TRIVIAL
+def _init_extract_worker(
+    budget_sec: float,
+    max_partitions: int,
+    skip_trivial: bool,
+    quality_filter: str = "none",
+) -> None:
+    global _WORKER_RANKER, _WORKER_SKIP_TRIVIAL, _WORKER_QUALITY_FILTER
     os.environ["PYTHONHASHSEED"] = "0"
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         os.environ[var] = "1"
     _WORKER_SKIP_TRIVIAL = bool(skip_trivial)
+    _WORKER_QUALITY_FILTER = str(quality_filter or "none")
     budget = RetrievalBudget.realtime(time_budget_sec=budget_sec) if budget_sec > 0 else None
     _WORKER_RANKER = StructuralCandidateRanker(
         max_partitions=max_partitions,
@@ -174,11 +269,16 @@ def _extract_match_batch(task: tuple[list[str], dict[str, int]]) -> dict[str, An
                 if cap > 0 and len(by_split.get(split, ())) >= cap:
                     break
                 stats[f"dec_total_{split}"] += 1
+                if split == "train" and _WORKER_QUALITY_FILTER == "winner_clean":
+                    reject_reason = _train_quality_reject_reason(dec)
+                    if reject_reason is not None:
+                        stats[f"filter_drop_{reject_reason}"] += 1
+                        continue
                 ranked = ranker.rank(list(dec.hand), dec.legal_actions, dec.context, top_k=TOPK)
                 if not ranked:
                     continue
                 valid_count = len(ranked)
-                slot = _match_human_slot(ranked, dec.human_action)
+                slot = _match_human_slot(ranked, dec.human_action, cur_rank=dec.level)
                 if slot is None:
                     stats[f"dec_uncovered_{split}"] += 1
                     continue
@@ -323,10 +423,13 @@ def extract_kscb_shards(
     retrieval_budget_sec: float = 1.0,
     max_partitions: int = 8,
     skip_trivial: bool = True,
+    quality_filter: str = "none",
     max_hours: float = 8.0,
     expected_sha256: str | None = PINNED_KSCB_SHA256,
 ) -> dict[str, Any]:
     """Extract KSCB human decisions into verified ``.npz`` shards."""
+    if quality_filter not in ("none", "winner_clean"):
+        raise ValueError(f"Unsupported quality_filter={quality_filter!r}; expected 'none' or 'winner_clean'")
     started = time.monotonic()
     deadline = started + float(max_hours) * 3600.0
     dataset_path = Path(dataset_path)
@@ -396,7 +499,7 @@ def extract_kscb_shards(
         return False
 
     if num_workers <= 0:
-        _init_extract_worker(retrieval_budget_sec, max_partitions, skip_trivial)
+        _init_extract_worker(retrieval_budget_sec, max_partitions, skip_trivial, quality_filter)
         while True:
             if time.monotonic() >= deadline:
                 stopped_early = True
@@ -414,7 +517,7 @@ def extract_kscb_shards(
             max_workers=int(num_workers),
             mp_context=ctx_mp,
             initializer=_init_extract_worker,
-            initargs=(retrieval_budget_sec, max_partitions, skip_trivial),
+            initargs=(retrieval_budget_sec, max_partitions, skip_trivial, quality_filter),
         ) as pool:
             inflight = []
             max_inflight = max(2, int(num_workers) * 2)
@@ -463,6 +566,7 @@ def extract_kscb_shards(
         "retrieval_budget_sec": retrieval_budget_sec,
         "max_partitions": max_partitions,
         "skip_trivial": skip_trivial,
+        "quality_filter": quality_filter,
         "stopped_early": stopped_early,
         "elapsed_sec": elapsed_sec,
         "stats": dict(sorted(agg_stats.items())),
@@ -502,6 +606,7 @@ class KSCBShardDataset:
         play_weight: float = 1.25,
         non_level2_weight: float = 1.20,
         tribute_weight: float = 1.20,
+        opening_single_weight: float = 1.0,
         max_weight: float = 4.0,
     ) -> None:
         self.state = state
@@ -524,7 +629,21 @@ class KSCBShardDataset:
             w = np.where((flags & FLAG_NON_LEVEL2) != 0, w * float(non_level2_weight), w)
         if tribute_weight != 1.0:
             w = np.where((flags & FLAG_TRIBUTE) != 0, w * float(tribute_weight), w)
-        self.sample_weight = np.clip(w, 0.5, float(max_weight)).astype(np.float32)
+        if opening_single_weight != 1.0 and len(action) > 0:
+            idx_lead = TRICK_KINDS.index("Unknown")
+            idx_single = ACTION_KINDS.index("Single")
+            is_lead = state[:, STATE_TRICK_KIND_OFFSET + idx_lead].astype(np.float32) > 0.5
+            my_cards = np.round(state[:, STATE_PUBLIC_COUNTS_OFFSET].astype(np.float32) * 27.0)
+            cand_kinds = np.argmax(
+                candidates[:, :, CARD_DIM : CARD_DIM + ACTION_KIND_DIM].astype(np.float32), axis=-1
+            )
+            chosen_kind = cand_kinds[np.arange(len(action)), action.astype(np.int64)]
+            valid_c = mask.astype(np.float32) > 0.5
+            has_nonsingle = np.any(valid_c & (cand_kinds != idx_single), axis=-1)
+            open_single_mask = is_lead & (my_cards >= 18.0) & (chosen_kind == idx_single) & has_nonsingle
+            w = np.where(open_single_mask, w * float(opening_single_weight), w)
+        min_w = min(0.5, max(0.05, float(opening_single_weight)))
+        self.sample_weight = np.clip(w, min_w, float(max_weight)).astype(np.float32)
 
     def __len__(self) -> int:
         return int(self.action.shape[0])
@@ -624,6 +743,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--retrieval-budget-sec", type=float, default=1.0)
     p.add_argument("--max-partitions", type=int, default=8)
     p.add_argument("--keep-trivial", action="store_true", help="Also keep 1-action forced decisions.")
+    p.add_argument(
+        "--quality-filter",
+        choices=("none", "winner_clean"),
+        default="none",
+        help="Optional train-split quality filter ('winner_clean' keeps winning-team clean play; val/test stay unfiltered).",
+    )
     p.add_argument("--max-hours", type=float, default=8.0)
     p.add_argument("--skip-sha-check", action="store_true")
     return p
@@ -645,6 +770,7 @@ def main(argv: list[str] | None = None) -> int:
         retrieval_budget_sec=args.retrieval_budget_sec,
         max_partitions=args.max_partitions,
         skip_trivial=not args.keep_trivial,
+        quality_filter=args.quality_filter,
         max_hours=args.max_hours,
         expected_sha256=None if args.skip_sha_check else PINNED_KSCB_SHA256,
     )

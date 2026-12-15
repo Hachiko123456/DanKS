@@ -1,0 +1,50 @@
+{
+  "schema": "danks_v4_kscb_clean_summary_v1",
+  "source_domain": "kscb_match",
+  "seat_frame": "kscb_cw",
+  "turn_direction": "cw",
+  "input_file": "d:\\project\\DanKS\\datasets\\guandan_matches.jsonl.gz",
+  "input_sha256": "72377a12553c85c2f3ecdc7fede553ef1382ac5465179606a623bc61f9648cfa",
+  "output_file": "kscb_clean.jsonl.gz",
+  "output_sha256": "0b88b9fac49927dc843b42a1bae3770ef538b0689bcf74ca4dc3ca976d1a74af",
+  "total_matches": 1305,
+  "total_rounds_seen": 14823,
+  "kept_rounds": 14823,
+  "dropped_rounds": 0,
+  "drop_reasons": {},
+  "total_actions": 1217604,
+  "score_none_rescued": 4403,
+  "win_index_zero_rescued": 3821,
+  "seat_swap_rounds_kept": 25,
+  "unique_deal_fp_exact": 14823,
+  "unique_deal_fp_rotinv": 14823,
+  "tribute_kind_counts": {
+    "anti": 2221,
+    "double": 4673,
+    "none": 1340,
+    "single": 6589
+  },
+  "bean_grade_mult_counts": {
+    "1": 4568,
+    "2": 2804,
+    "4": 7451
+  },
+  "match_split_counts": {
+    "test": 1495,
+    "train": 11976,
+    "val": 1352
+  },
+  "action_combo_counts": {
+    "Bomb": 79603,
+    "FourKings": 283,
+    "PASS": 667840,
+    "Pair": 97819,
+    "Single": 227377,
+    "Straight": 33518,
+    "StraightFlush": 28334,
+    "StraightPair": 14147,
+    "StraightTriple": 4934,
+    "Triple": 14846,
+    "TriplePlus": 48903
+  }
+}

@@ -206,14 +206,17 @@ def main():
     native_dir = root / config["sources"]["danks"] / "DanKS/retrieval/native_cpp"
     command([sys.executable, "setup.py", "build_ext", "--inplace"], env=env, cwd=native_dir, log_name="native_build.log")
 
-    # Verify both C++ kernels load cleanly
+    # Verify both C++ kernels load cleanly AND Bug A/B/C + seat perspective parity pass
     native_check = (
         "import json; from DanKS.retrieval import native_cover, native_actor_core; "
+        "from DanKS.training.behavior_audit import run_retrieval_regression_checks; "
         "assert native_cover.available() and native_actor_core.available(); "
-        "print(json.dumps({'native_cover': True, 'native_actor_core': True}))"
+        "checks = run_retrieval_regression_checks(); "
+        "print(json.dumps({'native_cover': True, 'native_actor_core': True, 'retrieval_checks': checks}))"
     )
     native_info = json.loads(subprocess.check_output([sys.executable, "-c", native_check], env=env, text=True).strip())
-    note("native_preflight_passed", **native_info)
+    write(WORK / "retrieval_checks.json", native_info["retrieval_checks"])
+    note("native_preflight_passed", native_cover=True, native_actor_core=True, retrieval_checks_passed=True)
 
     dataset_path = root / config["kscb"]["path"]
     if digest(dataset_path) != config["kscb"]["sha256"]:
@@ -233,6 +236,7 @@ def main():
         "--matches-per-task", str(ecfg["matches_per_task"]),
         "--retrieval-budget-sec", str(ecfg["retrieval_budget_sec"]),
         "--max-partitions", str(ecfg["max_partitions"]),
+        "--quality-filter", str(ecfg.get("quality_filter", "none")),
         "--max-hours", str(ecfg["max_hours"]),
     ]
     if ecfg.get("keep_trivial", False):

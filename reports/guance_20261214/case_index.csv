@@ -1,0 +1,9 @@
+﻿file,timeUTC,reason,session,version,vision
+hc-1051d061d038d18a37f2cda982713c67.case,2026-12-14 04:18:57.486000+00:00,turn_changed,s-d85c0ca6fa84a12d25b7e38b,63,hand_obscured
+hc-433d2ed7be7ad4c2980704c3bf6cae3d.case,2026-12-14 04:19:23.054000+00:00,turn_changed,s-7e42ffae78cc0ddc7ecfc0fe,75,unsafe_geometry
+hc-6bd4a6d94ca694b8e0f16ce2ba1b7aa8.case,2026-12-14 04:19:27.123000+00:00,turn_changed,s-ea177dd02c180061517047e6,78,unsafe_geometry
+hc-7a276943bf4f0172f33a86b43cc9deb0.case,2026-12-14 04:19:18.043000+00:00,turn_changed,s-47ecf310adf71bd8fe1e9708,72,unsafe_geometry
+hc-7a569603c29e5c0c4f06c91dc3f12bba.case,2026-12-14 04:19:33.488000+00:00,turn_changed,s-5afae17d89f43216606765bb,81,unsafe_geometry
+hc-c89297a71fc68e2e1248b7d8ee8d3458.case,2026-12-14 04:19:38.458000+00:00,turn_changed,s-71705d571d6bf97244a09f29,84,hand_obscured
+hc-ca44b334d17cae4ad025f5a755bd3354.case,2026-12-14 04:19:01.650000+00:00,turn_changed,s-1e7f584759e66ed0a38f73b0,67,unsafe_geometry
+hc-f449fb940a3fa1bde9fcc69d0d4ac169.case,2026-12-14 04:19:04.675000+00:00,turn_changed,s-027b316e3e24794eca6e2d6b,69,unsafe_geometry

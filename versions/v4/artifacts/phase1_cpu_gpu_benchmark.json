@@ -1,0 +1,452 @@
+{
+  "schema_version": "danks_v4_phase1_bench_v1",
+  "timestamp_utc": "2026-12-06T17:43:28Z",
+  "environment": {
+    "platform": "Windows-11-10.0.26300-SP0",
+    "python_version": "3.12.0",
+    "cpu_count": 12,
+    "torch_version": "2.9.1+cu126",
+    "cuda_available": true,
+    "gpu_name": "NVIDIA GeForce RTX 3050 Ti Laptop GPU"
+  },
+  "part1_single_thread_cpu_latency": {
+    "dataset": "tencent_room_train.jsonl",
+    "num_games": 100,
+    "total_turns": 8172,
+    "lead_turns": 1320,
+    "follow_turns": 6852,
+    "bench_wall_s": 28.51,
+    "thread_config": {
+      "OMP_NUM_THREADS": "1",
+      "MKL_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "torch_num_threads": 1,
+      "torch_num_interop_threads": 1
+    },
+    "deploy_model_params": 2380738,
+    "n1_short_circuit": {
+      "skipped_turns": 1876,
+      "nn_evaluated_turns": 6296,
+      "skipped_pct": 22.96
+    },
+    "action_space_stats": {
+      "all_raw_n": {
+        "count": 8172,
+        "avg": 44.999,
+        "p50": 5.0,
+        "p95": 198.0,
+        "p99": 872.6,
+        "max": 3226
+      },
+      "all_dedup_n": {
+        "count": 8172,
+        "avg": 23.888,
+        "p50": 4.0,
+        "p95": 72.4,
+        "p99": 458.3,
+        "max": 2353
+      },
+      "lead_raw_n": {
+        "count": 1320,
+        "avg": 189.524,
+        "p50": 41.5,
+        "p95": 1010.3,
+        "p99": 1845.6,
+        "max": 3226
+      },
+      "lead_dedup_n": {
+        "count": 1320,
+        "avg": 92.413,
+        "p50": 21.0,
+        "p95": 488.0,
+        "p99": 1219.8,
+        "max": 2353
+      }
+    },
+    "all_turns_ms": {
+      "total": {
+        "count": 8172,
+        "avg": 3.393,
+        "p50": 3.462,
+        "p95": 6.0596,
+        "p99": 15.4768,
+        "max": 51.3998
+      },
+      "total_no_gc": {
+        "count": 8172,
+        "avg": 3.3816,
+        "p50": 3.462,
+        "p95": 6.0381,
+        "p99": 15.1806,
+        "max": 49.295
+      },
+      "stages": {
+        "moves": {
+          "count": 8172,
+          "avg": 0.5197,
+          "p50": 0.1982,
+          "p95": 1.736,
+          "p99": 7.7273,
+          "max": 24.6177
+        },
+        "dedup": {
+          "count": 8172,
+          "avg": 0.113,
+          "p50": 0.057,
+          "p95": 0.3254,
+          "p99": 1.3438,
+          "max": 6.5975
+        },
+        "encode": {
+          "count": 8172,
+          "avg": 0.3739,
+          "p50": 0.3436,
+          "p95": 0.5496,
+          "p99": 1.1692,
+          "max": 5.2759
+        },
+        "nn": {
+          "count": 8172,
+          "avg": 2.3864,
+          "p50": 2.8321,
+          "p95": 3.7414,
+          "p99": 5.5098,
+          "max": 16.0617
+        }
+      }
+    },
+    "lead_turns_ms": {
+      "total": {
+        "count": 1320,
+        "avg": 5.7876,
+        "p50": 4.0908,
+        "p95": 16.6785,
+        "p99": 31.1289,
+        "max": 51.3998
+      },
+      "total_no_gc": {
+        "count": 1320,
+        "avg": 5.7271,
+        "p50": 4.0908,
+        "p95": 16.3,
+        "p99": 30.206,
+        "max": 49.295
+      },
+      "stages": {
+        "moves": {
+          "count": 1320,
+          "avg": 1.6802,
+          "p50": 0.4393,
+          "p95": 8.58,
+          "p99": 15.6138,
+          "max": 24.6177
+        },
+        "dedup": {
+          "count": 1320,
+          "avg": 0.3035,
+          "p50": 0.0919,
+          "p95": 1.479,
+          "p99": 3.3667,
+          "max": 6.5975
+        },
+        "encode": {
+          "count": 1320,
+          "avg": 0.4849,
+          "p50": 0.3659,
+          "p95": 1.2347,
+          "p99": 2.6585,
+          "max": 5.2759
+        },
+        "nn": {
+          "count": 1320,
+          "avg": 3.319,
+          "p50": 3.1159,
+          "p95": 5.7507,
+          "p99": 9.5301,
+          "max": 16.0617
+        }
+      }
+    },
+    "follow_turns_ms": {
+      "total": {
+        "count": 6852,
+        "avg": 2.9317,
+        "p50": 3.4065,
+        "p95": 4.7133,
+        "p99": 7.5505,
+        "max": 28.9627
+      },
+      "stages": {
+        "moves": {
+          "count": 6852,
+          "avg": 0.2961,
+          "p50": 0.186,
+          "p95": 0.7132,
+          "p99": 2.501,
+          "max": 15.38
+        },
+        "dedup": {
+          "count": 6852,
+          "avg": 0.0763,
+          "p50": 0.0547,
+          "p95": 0.1975,
+          "p99": 0.4598,
+          "max": 2.6253
+        },
+        "encode": {
+          "count": 6852,
+          "avg": 0.3525,
+          "p50": 0.3416,
+          "p95": 0.4909,
+          "p99": 0.6805,
+          "max": 2.3119
+        },
+        "nn": {
+          "count": 6852,
+          "avg": 2.2068,
+          "p50": 2.7903,
+          "p95": 3.4941,
+          "p99": 4.1049,
+          "max": 8.6455
+        }
+      }
+    },
+    "gc_frozen": true,
+    "gc_diagnostics": {
+      "gc_frozen": true,
+      "total_gc_events": 801,
+      "gen2_pause_count": 5,
+      "gen2_pauses_ms": [
+        0.71,
+        0.45,
+        0.51,
+        0.43,
+        0.42
+      ]
+    },
+    "extreme_turn": {
+      "total_ms": 51.3998,
+      "gc_ms": 2.1048,
+      "no_gc_ms": 49.295,
+      "moves_ms": 23.4647,
+      "dedup_ms": 6.5975,
+      "encode_ms": 5.2759,
+      "nn_ms": 16.0617,
+      "is_free_lead": true,
+      "raw_n": 3226,
+      "ded_n": 2353,
+      "hand_size": 27,
+      "level": "Q"
+    },
+    "gates": {
+      "all_avg_lt_8ms": {
+        "measured_ms": 3.393,
+        "limit_ms": 8.0,
+        "passed": true
+      },
+      "all_p95_lt_18ms": {
+        "measured_ms": 6.0596,
+        "limit_ms": 18.0,
+        "passed": true
+      },
+      "lead_p99_lt_35ms": {
+        "measured_ms": 31.1289,
+        "limit_ms": 35.0,
+        "passed": true
+      },
+      "extreme_max_lt_90ms": {
+        "measured_ms": 51.3998,
+        "limit_ms": 90.0,
+        "passed": true
+      }
+    },
+    "all_gates_passed": true
+  },
+  "part2_topology_shootout": {
+    "games_per_topology": 80,
+    "temperature": 1.0,
+    "max_shm_n": 1024,
+    "max_batch_wait_ms": 1.5,
+    "models_per_table": [
+      "v4_current (seats 0,2)",
+      "v4_pool_0 (seats 1,3)"
+    ],
+    "gpu_available": true,
+    "gpu_name": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+    "gpu_batch_scaling_n30": [
+      {
+        "batch_size": 1,
+        "actions_per_step": 30,
+        "ms_per_batch": 3.825,
+        "ms_per_item": 3.8245,
+        "nn_steps_per_sec": 261.5
+      },
+      {
+        "batch_size": 4,
+        "actions_per_step": 30,
+        "ms_per_batch": 5.612,
+        "ms_per_item": 1.4029,
+        "nn_steps_per_sec": 712.8
+      },
+      {
+        "batch_size": 8,
+        "actions_per_step": 30,
+        "ms_per_batch": 5.669,
+        "ms_per_item": 0.7087,
+        "nn_steps_per_sec": 1411.1
+      },
+      {
+        "batch_size": 16,
+        "actions_per_step": 30,
+        "ms_per_batch": 5.783,
+        "ms_per_item": 0.3614,
+        "nn_steps_per_sec": 2766.7
+      },
+      {
+        "batch_size": 32,
+        "actions_per_step": 30,
+        "ms_per_batch": 7.016,
+        "ms_per_item": 0.2192,
+        "nn_steps_per_sec": 4561.2
+      },
+      {
+        "batch_size": 64,
+        "actions_per_step": 30,
+        "ms_per_batch": 8.112,
+        "ms_per_item": 0.1268,
+        "nn_steps_per_sec": 7889.3
+      }
+    ],
+    "runs": {
+      "w4": {
+        "num_workers": 4,
+        "topology_a_gpu_shm": {
+          "topology": "gpu_shm_server",
+          "num_workers": 4,
+          "device": "cuda",
+          "games_completed": 80,
+          "total_steps": 10700,
+          "nn_steps": 5719,
+          "short_circuit_steps": 4981,
+          "short_circuit_pct": 46.55,
+          "max_dedup_n_seen": 2107,
+          "startup_s": 5.558,
+          "steady_wall_s": 19.417,
+          "total_wall_s": 24.975,
+          "games_per_hour": 14832.4,
+          "steps_per_sec": 551.1,
+          "nn_steps_per_sec": 294.5,
+          "server_stats": {
+            "total_requests": 5719,
+            "total_batches": 1591,
+            "total_model_dispatches": 2870,
+            "mean_batch_size": 1.993,
+            "mean_overall_batch_size": 3.595,
+            "max_batch_size": 4,
+            "overflow_requests": 13,
+            "peak_overflow_n": 2107,
+            "per_model_requests": {
+              "1": 2843,
+              "0": 2876
+            },
+            "server_forward_time_s": 15.4324,
+            "server_batch_prep_time_s": 0.7706,
+            "gpu_busy_pct": 79.48
+          }
+        },
+        "topology_b_cpu_workers": {
+          "topology": "single_core_cpu_workers",
+          "num_workers": 4,
+          "device": "cpu (OMP_NUM_THREADS=1)",
+          "verified_worker_torch_threads": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "games_completed": 80,
+          "total_steps": 10499,
+          "nn_steps": 5594,
+          "short_circuit_steps": 4905,
+          "short_circuit_pct": 46.72,
+          "max_dedup_n_seen": 2107,
+          "startup_s": 3.029,
+          "steady_wall_s": 7.975,
+          "total_wall_s": 11.004,
+          "games_per_hour": 36112.7,
+          "steps_per_sec": 1316.5,
+          "nn_steps_per_sec": 701.4
+        },
+        "gpu_vs_cpu_games_per_hour_ratio": 0.411,
+        "winner": "topology_b_cpu_workers"
+      },
+      "w8": {
+        "num_workers": 8,
+        "topology_a_gpu_shm": {
+          "topology": "gpu_shm_server",
+          "num_workers": 8,
+          "device": "cuda",
+          "games_completed": 80,
+          "total_steps": 10695,
+          "nn_steps": 5667,
+          "short_circuit_steps": 5028,
+          "short_circuit_pct": 47.01,
+          "max_dedup_n_seen": 2107,
+          "startup_s": 6.411,
+          "steady_wall_s": 12.061,
+          "total_wall_s": 18.472,
+          "games_per_hour": 23879.2,
+          "steps_per_sec": 886.8,
+          "nn_steps_per_sec": 469.9,
+          "server_stats": {
+            "total_requests": 5667,
+            "total_batches": 856,
+            "total_model_dispatches": 1643,
+            "mean_batch_size": 3.449,
+            "mean_overall_batch_size": 6.62,
+            "max_batch_size": 8,
+            "overflow_requests": 13,
+            "peak_overflow_n": 2107,
+            "per_model_requests": {
+              "1": 2842,
+              "0": 2825
+            },
+            "server_forward_time_s": 9.5813,
+            "server_batch_prep_time_s": 0.4842,
+            "gpu_busy_pct": 79.44
+          }
+        },
+        "topology_b_cpu_workers": {
+          "topology": "single_core_cpu_workers",
+          "num_workers": 8,
+          "device": "cpu (OMP_NUM_THREADS=1)",
+          "verified_worker_torch_threads": [
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1
+          ],
+          "games_completed": 80,
+          "total_steps": 10812,
+          "nn_steps": 5763,
+          "short_circuit_steps": 5049,
+          "short_circuit_pct": 46.7,
+          "max_dedup_n_seen": 2107,
+          "startup_s": 3.926,
+          "steady_wall_s": 6.27,
+          "total_wall_s": 10.195,
+          "games_per_hour": 45935.0,
+          "steps_per_sec": 1724.5,
+          "nn_steps_per_sec": 919.2
+        },
+        "gpu_vs_cpu_games_per_hour_ratio": 0.52,
+        "winner": "topology_b_cpu_workers"
+      }
+    },
+    "recommendation": "For synchronous 1-env/worker across 2 models at W=8 on local Windows (NVIDIA GeForce RTX 3050 Ti Laptop GPU), Topology B (single-core OMP=1 CPU workers: 45935 games/hr) beat Topology A (GPU SHM: 23879 games/hr, 0.52x, mean GPU batch=3.45, GPU busy=79.4%) because WDDM eager launch latency (~5-6 ms/dispatch) is under-amortized at B~3.4. GPU batch scaling confirms fixed eager kernel-launch overhead dominates at small batch (B=32 reaches 4561 NN steps/s vs ~919 NN steps/s across 8 CPU cores). Recommendation for Phase 2.5/3 Colab L4/T4: use single-core CPU workers when running <=8 synchronous 1-env workers (or on 12+ vCPU hosts), and switch to Topology A (GPU SHMInferenceServer) with multi-env-per-worker (e.g. 4 envs/worker -> effective B=16-32) or >=16 workers on Linux Colab L4 (no WDDM overhead + instant SHM hot weight reload)."
+  }
+}

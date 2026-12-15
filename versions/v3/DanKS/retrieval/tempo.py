@@ -33,6 +33,7 @@ class TempoContext:
     last_player_is_opponent: bool
     last_player_is_partner: bool
     current_kind: str
+    partner_cards: int = 27
 
 
 def _partner_seat(ctx: RetrievalContext) -> int:
@@ -58,8 +59,10 @@ def _estimated_steps(card_count: int) -> float:
 
 def opponent_short_pressure(ctx: RetrievalContext) -> float:
     best = 0.0
-    for seat, left in enumerate(ctx.public_counts):
-        if seat == ctx.my_seat or not _is_opponent(ctx, seat) or left <= 0:
+    # ctx.public_counts is relative to actor: (me, next_opp, partner, prev_opp).
+    for rel_seat, pos_factor in ((1, 1.0), (3, 0.7)):
+        left = ctx.public_counts[rel_seat]
+        if left <= 0:
             continue
         if left == 1:
             base = 1.0
@@ -71,21 +74,21 @@ def opponent_short_pressure(ctx: RetrievalContext) -> float:
             base = 0.28
         else:
             base = 0.0
-        best = max(best, base * _position_factor(ctx, seat))
+        best = max(best, base * pos_factor)
     return max(0.0, min(1.0, best))
 
 
 def _opponent_min_steps(ctx: RetrievalContext) -> float:
     values = [
-        _estimated_steps(left)
-        for seat, left in enumerate(ctx.public_counts)
-        if seat != ctx.my_seat and _is_opponent(ctx, seat) and left > 0
+        _estimated_steps(ctx.public_counts[rel_seat])
+        for rel_seat in (1, 3)
+        if ctx.public_counts[rel_seat] > 0
     ]
     return min(values) if values else 0.0
 
 
 def _partner_steps(ctx: RetrievalContext) -> float:
-    return _estimated_steps(ctx.public_counts[_partner_seat(ctx)])
+    return _estimated_steps(ctx.public_counts[2])
 
 
 def _retake_count(partition: Partition, ctx: RetrievalContext) -> float:
@@ -104,7 +107,7 @@ def _retake_count(partition: Partition, ctx: RetrievalContext) -> float:
 
 def _partner_help(ctx: RetrievalContext) -> float:
     partner = _partner_seat(ctx)
-    left = ctx.public_counts[partner]
+    left = ctx.public_counts[2]
     help_score = 0.0
     if left <= 2:
         help_score += 0.75
@@ -122,22 +125,32 @@ def _must_block(ctx: RetrievalContext) -> float:
     if kind == "Lead":
         return 0.0
     target_size = max(1, ctx.current_size or action_type_size(kind))
+    rel_last = ((int(ctx.last_player) - int(ctx.my_seat)) % 4) if ctx.last_player is not None else -1
     best = 0.0
-    for seat, left in enumerate(ctx.public_counts):
-        if seat == ctx.my_seat or not _is_opponent(ctx, seat) or left <= 0:
+    for rel_seat, pos_factor in ((1, 1.0), (3, 0.7)):
+        left = ctx.public_counts[rel_seat]
+        if left <= 0:
             continue
-        if ctx.last_player == seat and left <= target_size:
+        if rel_last == rel_seat and left <= target_size:
             best = max(best, 1.0)
+        elif rel_last == rel_seat and left <= 3:
+            # Opponent currently holds the trick and has <=3 cards left (1 hand to win).
+            best = max(best, 0.92)
+        elif rel_last == rel_seat and left <= 5:
+            # Opponent currently holds the trick and has <=5 cards left (any 5-card
+            # Straight / ThreeWithTwo / StraightFlush / 5-Bomb finishes next turn).
+            best = max(best, 0.88 if target_size >= 4 else 0.78)
         elif left <= target_size:
-            best = max(best, 0.82 * _position_factor(ctx, seat))
+            best = max(best, 0.82 * pos_factor)
         elif left <= target_size + 2:
-            best = max(best, 0.52 * _position_factor(ctx, seat))
+            best = max(best, 0.52 * pos_factor)
     return max(0.0, min(1.0, best))
 
 
 def build_tempo_context(ctx: RetrievalContext) -> TempoContext:
     partner = _partner_seat(ctx)
     last_player = int(ctx.last_player) if ctx.last_player is not None else None
+    partner_cards = int(ctx.public_counts[2]) if len(ctx.public_counts) > 2 else 27
     return TempoContext(
         partner_min_steps=_partner_steps(ctx),
         opponent_min_steps_min=_opponent_min_steps(ctx),
@@ -148,6 +161,7 @@ def build_tempo_context(ctx: RetrievalContext) -> TempoContext:
         last_player_is_opponent=last_player is not None and _is_opponent(ctx, last_player),
         last_player_is_partner=last_player == partner,
         current_kind=normalize_kind(ctx.current_kind),
+        partner_cards=partner_cards,
     )
 
 
@@ -166,7 +180,12 @@ def tempo_features_from_context(
         if ctx is None:
             raise ValueError("ctx is required when retake_count is not provided")
         retake_count = _retake_count(partition, ctx)
-    can_race = 1.0 if (my_steps <= 2 and retake_count >= 0.5) or (my_steps <= tempo_ctx.opponent_min_steps_min and retake_count >= 1.2) else 0.0
+    can_race = (
+        1.0
+        if (my_steps <= 2 and retake_count >= 0.5)
+        or (my_steps <= 4 and my_steps <= tempo_ctx.opponent_min_steps_min and retake_count >= 1.35)
+        else 0.0
+    )
     return TempoFeatures(
         my_min_steps=my_steps,
         partner_min_steps=tempo_ctx.partner_min_steps,
@@ -245,7 +264,20 @@ def tempo_action_value_from_context(
         if tempo_ctx.current_kind == "Lead":
             value += 55.0
 
-    if is_pass and features.can_race > 0.0 and features.partner_follow_help < 0.35:
+    # Winning the trick with exactly 1 hand left is a near-guaranteed next-turn close.
+    if not is_pass and features.my_min_steps == 1.0 and tempo_ctx.current_kind != "Lead":
+        value += 420.0
+
+    # Partner is at 1-2 cards while opponent holds initiative: reclaiming lead
+    # unlocks partner's immediate finish (or our own double-up finish).
+    if tempo_ctx.last_player_is_opponent and 1 <= tempo_ctx.partner_cards <= 2:
+        partner_urg = 1.0 if tempo_ctx.partner_cards == 1 else 0.65
+        if is_pass:
+            value -= 180.0 * partner_urg
+        else:
+            value += 220.0 * partner_urg * max(0.35, current_control)
+
+    if is_pass and features.can_race > 0.0 and (not tempo_ctx.last_player_is_partner or features.partner_follow_help < 0.35):
         value -= 80.0
 
     # If partner is currently winning this trick and can help, passing is often

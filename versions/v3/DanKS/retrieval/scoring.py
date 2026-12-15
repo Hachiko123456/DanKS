@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 from collections import Counter
 from typing import Mapping
 
-from .cards import NORMAL_RANKS, card_rank, rank_strength
+from .cards import NORMAL_RANKS, card_rank, heart_level_card, rank_strength
 from .context import RetrievalContext
 from .models import ActionCandidate, CardGroup, Partition, effective_group_cost
 from .rules import POINTS, can_follow_action, normalize_kind, plain_points
@@ -205,7 +205,10 @@ def _higher_unknown_count(ctx: RetrievalContext, rank: str | None, *, use_level:
 
 def _same_kind_control(group: CardGroup, ctx: RetrievalContext, target_kind: str) -> float:
     kind = normalize_kind(group.kind)
-    if kind != normalize_kind(target_kind):
+    target = normalize_kind(target_kind)
+    if kind in BOMB_KINDS and target in BOMB_KINDS:
+        pass
+    elif kind != target:
         return 0.0
     if kind in {"Single", "Pair", "Triple", "TriplePlus"}:
         base = rank_strength(group.rank, ctx.cur_rank, ctx.remaining_detail)
@@ -240,6 +243,17 @@ def _bomb_cover_control(group: CardGroup, target_kind: str) -> float:
     return 0.0
 
 
+def _top_nonbomb_pressure_index(ctx: RetrievalContext) -> int:
+    best_idx = 0
+    best_val = -1.0
+    for idx in range(7):
+        val = pressure(ctx, RETAKE_KINDS[idx])
+        if val > best_val:
+            best_val = val
+            best_idx = idx
+    return best_idx
+
+
 def _current_trick_control(group: CardGroup, ctx: RetrievalContext) -> float:
     kind = normalize_kind(ctx.current_kind)
     if kind == "Lead" or not ctx.current_rank:
@@ -253,9 +267,24 @@ def _current_trick_control(group: CardGroup, ctx: RetrievalContext) -> float:
 
 def control_by_kind(group: CardGroup, ctx: RetrievalContext, target_kind: str) -> float:
     target_kind = normalize_kind(target_kind)
-    if ctx.current_rank and target_kind == normalize_kind(ctx.current_kind):
+    current_kind = normalize_kind(ctx.current_kind)
+    if ctx.current_rank and (
+        target_kind == current_kind
+        or (target_kind == "Bomb" and current_kind in BOMB_KINDS)
+    ):
         return _current_trick_control(group, ctx)
-    return max(_same_kind_control(group, ctx, target_kind), _bomb_cover_control(group, target_kind))
+    same = _same_kind_control(group, ctx, target_kind)
+    if normalize_kind(group.kind) in BOMB_KINDS and target_kind not in BOMB_KINDS:
+        # Single-use bomb conservation: a bomb can only be spent once, so it
+        # covers at most ONE non-bomb trick dimension (the active trick when
+        # following a non-bomb play, or the highest-pressure non-bomb kind on
+        # Lead / Bomb tricks) rather than multiplying across all 7 dimensions.
+        if ctx.current_rank and current_kind in RETAKE_KINDS[:7]:
+            return same
+        if target_kind == RETAKE_KINDS[_top_nonbomb_pressure_index(ctx)]:
+            return max(same, _bomb_cover_control(group, target_kind))
+        return same
+    return same
 
 
 def retake_value(partition: Partition, ctx: RetrievalContext, primary_kind: str | None = None) -> float:
@@ -320,23 +349,27 @@ def lead_action_value(action: ActionCandidate, ctx: RetrievalContext) -> float:
 
 
 def action_spend_penalty(action: ActionCandidate, ctx: RetrievalContext) -> float:
-    """Cost for spending scarce assets in the current action."""
+    """Cost for spending scarce assets (bombs, high controls, heart wildcards)."""
 
     if action.kind == "PASS" or not action.cards:
         return 0.0
+    wild = heart_level_card(ctx.cur_rank)
+    wild_used = sum(1 for card in action.cards if card == wild) if wild else 0
     if action.kind == "FourKings":
         return 2.5
     if action.kind == "StraightFlush":
-        return 1.8
+        return 1.8 + 0.20 * wild_used
     if action.kind == "Bomb":
-        return 1.0 + max(0, action.size - 4) * 0.25
+        return 1.0 + max(0, action.size - 4) * 0.25 + 0.20 * wild_used
+    my_cards = int(ctx.public_counts[0]) if ctx.public_counts and ctx.public_counts[0] > 0 else 14
+    wild_scale = 0.35 + 0.90 * min(1.0, max(0.0, (my_cards - 6.0) / 14.0))
     if action.kind == "Single":
         strength = rank_strength(action.rank, ctx.cur_rank, ctx.remaining_detail) if action.rank else 0.0
-        return max(0.0, strength - 0.72)
+        return max(0.0, strength - 0.72) + wild_scale * wild_used
     if action.kind == "Pair":
         strength = rank_strength(action.rank, ctx.cur_rank, ctx.remaining_detail) if action.rank else 0.0
-        return max(0.0, strength - 0.78) * 1.2
-    return 0.0
+        return max(0.0, strength - 0.78) * 1.2 + wild_scale * wild_used
+    return wild_scale * wild_used
 
 
 def _counter_subset(left: Counter[str], right: Counter[str]) -> bool:
@@ -359,6 +392,25 @@ def _break_severity(
     return _break_severity_from_counters(group, action, group_counter, action_counter, profile)
 
 
+def _triple_plus_kicker_only(
+    group_kind: str,
+    group_rank: str | None,
+    group_counter: Mapping[str, int],
+    action_items: tuple[tuple[str, int], ...] | Mapping[str, int],
+) -> bool:
+    """True when an action only touches the natural 2-card kicker pair of a TriplePlus."""
+    if group_kind != "TriplePlus" or not group_rank:
+        return False
+    core_natural = sum(count for card, count in group_counter.items() if card_rank(card) == group_rank)
+    if core_natural != 3:
+        return False
+    items = action_items.items() if isinstance(action_items, Mapping) else action_items
+    for card, count in items:
+        if count > 0 and group_counter.get(card, 0) > 0 and card_rank(card) == group_rank:
+            return False
+    return True
+
+
 def _break_severity_from_counters(
     group: CardGroup,
     action: ActionCandidate,
@@ -374,11 +426,35 @@ def _break_severity_from_counters(
     same_cards = overlap == group.size == action.size
     if same_cards and action_kind == group_kind:
         return 0.0
+    if action_kind in BOMB_KINDS and group_kind not in BOMB_KINDS:
+        return 0.0
+    if group_kind == "Bomb" and action_kind == "Bomb" and group.rank and action.rank == group.rank:
+        natural_in_group = sum(cnt for card, cnt in group_counter.items() if card_rank(card) == group.rank)
+        if action.size >= max(4, natural_in_group):
+            return 0.0
+    if group_kind == "Bomb" and action_kind in BOMB_KINDS and overlap == group.size:
+        return 0.0
+    if group_kind == "Bomb" and group.size <= 5 and action_kind in {"StraightFlush", "FourKings"}:
+        return 0.0
+    if group_kind == "StraightFlush" and action_kind in {"StraightFlush", "FourKings"}:
+        return 0.0
     if group_kind == "StraightFlush" and action_kind == "Bomb":
+        if action.size >= 6:
+            return 0.0
         return profile.straight_flush_to_bomb
     if same_cards:
         return 0.15
     base = profile.base_by_kind.get(group_kind, 0.0)
+    if group_kind in BOMB_KINDS and action_kind not in BOMB_KINDS:
+        if group_kind == "Bomb":
+            bomb_step = max(profile.bomb_break_size_bonus, 6.0)
+            base += max(0, group.size - 4) * bomb_step
+        elif group_kind == "StraightFlush":
+            base += max(0, group.size - 5) * 1.6
+        fraction = overlap / group.size
+        return base * (0.78 + 0.22 * fraction)
+    if _triple_plus_kicker_only(group_kind, group.rank, group_counter, action_counter):
+        base = min(base, profile.base_by_kind.get("Pair", 2.0))
     if group_kind == "Bomb":
         base += (group.size - 4) * profile.bomb_break_size_bonus
     if group_kind in BREAK_SEQUENCE_KINDS:
@@ -395,6 +471,8 @@ def _break_severity_from_precomputed(
     action_size: int,
     action_items: tuple[tuple[str, int], ...],
     profile: BreakPenaltyProfile = DEFAULT_BREAK_PENALTY_PROFILE,
+    group_rank: str | None = None,
+    action_rank: str | None = None,
 ) -> float:
     overlap = 0
     for card, count in action_items:
@@ -405,17 +483,88 @@ def _break_severity_from_precomputed(
     same_cards = overlap == group_size == action_size
     if same_cards and action_kind == group_kind:
         return 0.0
+    if action_kind in BOMB_KINDS and group_kind not in BOMB_KINDS:
+        return 0.0
+    if group_kind == "Bomb" and action_kind == "Bomb" and group_rank and action_rank == group_rank:
+        natural_in_group = sum(cnt for card, cnt in group_counter.items() if card_rank(card) == group_rank)
+        if action_size >= max(4, natural_in_group):
+            return 0.0
+    if group_kind == "Bomb" and action_kind in BOMB_KINDS and overlap == group_size:
+        return 0.0
+    if group_kind == "Bomb" and group_size <= 5 and action_kind in {"StraightFlush", "FourKings"}:
+        return 0.0
+    if group_kind == "StraightFlush" and action_kind in {"StraightFlush", "FourKings"}:
+        return 0.0
     if group_kind == "StraightFlush" and action_kind == "Bomb":
+        if action_size >= 6:
+            return 0.0
         return profile.straight_flush_to_bomb
     if same_cards:
         return 0.15
     base = profile.base_by_kind.get(group_kind, 0.0)
+    if group_kind in BOMB_KINDS and action_kind not in BOMB_KINDS:
+        if group_kind == "Bomb":
+            bomb_step = max(profile.bomb_break_size_bonus, 6.0)
+            base += max(0, group_size - 4) * bomb_step
+        elif group_kind == "StraightFlush":
+            base += max(0, group_size - 5) * 1.6
+        fraction = overlap / group_size
+        return base * (0.78 + 0.22 * fraction)
+    if _triple_plus_kicker_only(group_kind, group_rank, group_counter, action_items):
+        base = min(base, profile.base_by_kind.get("Pair", 2.0))
     if group_kind == "Bomb":
         base += (group_size - 4) * profile.bomb_break_size_bonus
     if group_kind in BREAK_SEQUENCE_KINDS:
         base += (group_size - 5) * 1.6
     fraction = overlap / group_size
     return base * (0.55 + 0.45 * fraction)
+
+
+def _is_wild_group(group: CardGroup) -> bool:
+    return bool(group.meta.get("wild_count") or group.meta.get("wild_as"))
+
+
+def _optimal_nonbomb_partitions(before_partitions, max_count: int = 4):
+    """Return min-step partitions (capped at ``max_count``) for non-bomb break checks.
+
+    Prevents suboptimal high-step partitions from inventing phantom TriplePlus or
+    StraightPair break penalties on otherwise loose singles/pairs while preserving
+    full max-across-all-partitions protection for natural Bombs and StraightFlushes.
+    """
+    if not before_partitions:
+        return []
+    min_steps = min(len(p.groups) for p in before_partitions)
+    return [p for p in before_partitions if len(p.groups) == min_steps][:max_count]
+
+
+def _optimal_wild_asset_partitions(before_partitions, max_count: int = 4):
+    """Return partitions achieving the highest wildcard bomb/SF asset tier (capped at 4).
+
+    When a single wildcard has multiple competing StraightFlush (or Bomb) draws,
+    taking ``min`` over these top-tier partitions prevents freezing all competing
+    draws while still protecting the unique wild SF/Bomb AND penalizing wasting
+    the wildcard itself (or downgrading a 1-wild SF into a 4-Bomb).
+    """
+    if not before_partitions:
+        return []
+    tiers = []
+    max_tier = 0
+    for p in before_partitions:
+        t = 0
+        for g in p.groups:
+            if not _is_wild_group(g):
+                continue
+            gk = normalize_kind(g.kind)
+            if gk == "StraightFlush":
+                t += 2
+            elif gk in BOMB_KINDS:
+                t += 1
+        tiers.append(t)
+        if t > max_tier:
+            max_tier = t
+    if max_tier <= 0:
+        return []
+    return [p for p, t in zip(before_partitions, tiers) if t == max_tier][:max_count]
 
 
 def break_group_penalty(
@@ -425,32 +574,61 @@ def break_group_penalty(
 ) -> float:
     """Penalty for playing a strict subset of a valuable current partition group.
 
-    We evaluate several plausible current partitions and keep the strongest
-    break signal. If one strong interpretation says this action breaks a
-    valuable group, the action should pay for that structural damage.
+    - Natural Bomb / StraightFlush / FourKings groups take ``max`` across ALL
+      partitions so natural bombs/SFs are never accidentally broken.
+    - Wildcard-assisted Bomb / StraightFlush groups take ``min`` across the
+      highest wild-asset-tier partitions so unique 1-wild SFs are protected and
+      SF > 4-Bomb hierarchy holds, without freezing multiple competing draws.
+    - Non-bomb groups take ``min`` across minimum-step optimal partitions.
     """
 
     if action.kind == "PASS" or not action.cards or not before_partitions:
         return 0.0
-    candidates: list[float] = []
     action_counter = Counter(action.cards)
+    bomb_best = 0.0
     for partition in before_partitions:
-        touched = [
-            (group, group_counter)
-            for group in partition.groups
-            for group_counter in (Counter(group.cards),)
-            if _counter_overlap(action_counter, group_counter) > 0
-        ]
-        if not touched:
-            candidates.append(0.0)
-            continue
-        candidates.append(
-            max(
-                _break_severity_from_counters(group, action, group_counter, action_counter, profile)
-                for group, group_counter in touched
-            )
-        )
-    return max(candidates) if candidates else 0.0
+        for group in partition.groups:
+            if normalize_kind(group.kind) not in BOMB_KINDS or _is_wild_group(group):
+                continue
+            group_counter = Counter(group.cards)
+            if _counter_overlap(action_counter, group_counter) > 0:
+                bomb_best = max(
+                    bomb_best,
+                    _break_severity_from_counters(group, action, group_counter, action_counter, profile),
+                )
+
+    wild_opt_parts = _optimal_wild_asset_partitions(before_partitions)
+    wild_candidates: list[float] = []
+    for partition in wild_opt_parts:
+        part_best = 0.0
+        for group in partition.groups:
+            if normalize_kind(group.kind) not in BOMB_KINDS or not _is_wild_group(group):
+                continue
+            group_counter = Counter(group.cards)
+            if _counter_overlap(action_counter, group_counter) > 0:
+                part_best = max(
+                    part_best,
+                    _break_severity_from_counters(group, action, group_counter, action_counter, profile),
+                )
+        wild_candidates.append(part_best)
+    wild_best = min(wild_candidates) if wild_candidates else 0.0
+
+    opt_parts = _optimal_nonbomb_partitions(before_partitions)
+    nonbomb_candidates: list[float] = []
+    for partition in opt_parts:
+        part_best = 0.0
+        for group in partition.groups:
+            if normalize_kind(group.kind) in BOMB_KINDS:
+                continue
+            group_counter = Counter(group.cards)
+            if _counter_overlap(action_counter, group_counter) > 0:
+                part_best = max(
+                    part_best,
+                    _break_severity_from_counters(group, action, group_counter, action_counter, profile),
+                )
+        nonbomb_candidates.append(part_best)
+    nonbomb_best = min(nonbomb_candidates) if nonbomb_candidates else 0.0
+    return max(bomb_best, wild_best, nonbomb_best)
 
 
 def break_group_penalty_table(
@@ -461,11 +639,85 @@ def break_group_penalty_table(
     """Exact break penalties for many actions from one pass over partitions."""
 
     active, penalties = prepare_break_group_penalty_table(actions)
-    if not active:
+    if not active or not before_partitions:
         return penalties
 
+    group_counter_cache: dict[int, Counter[str]] = {}
     for partition in before_partitions:
-        update_break_group_penalty_table(active, penalties, partition, profile=profile)
+        for group in partition.groups:
+            if normalize_kind(group.kind) not in BOMB_KINDS or _is_wild_group(group):
+                continue
+            key = id(group)
+            gc = group_counter_cache.get(key)
+            if gc is None:
+                gc = Counter(group.cards)
+                group_counter_cache[key] = gc
+            for action_index, action, action_counter in active:
+                if _counter_overlap(action_counter, gc) <= 0:
+                    continue
+                sev = _break_severity_from_counters(group, action, gc, action_counter, profile)
+                if sev > penalties[action_index]:
+                    penalties[action_index] = sev
+
+    wild_opt_parts = _optimal_wild_asset_partitions(before_partitions)
+    if wild_opt_parts:
+        wild_min: dict[int, float] | None = None
+        for partition in wild_opt_parts:
+            part_pen = {action_index: 0.0 for action_index, _, _ in active}
+            for group in partition.groups:
+                if normalize_kind(group.kind) not in BOMB_KINDS or not _is_wild_group(group):
+                    continue
+                key = id(group)
+                gc = group_counter_cache.get(key)
+                if gc is None:
+                    gc = Counter(group.cards)
+                    group_counter_cache[key] = gc
+                for action_index, action, action_counter in active:
+                    if _counter_overlap(action_counter, gc) <= 0:
+                        continue
+                    sev = _break_severity_from_counters(group, action, gc, action_counter, profile)
+                    if sev > part_pen[action_index]:
+                        part_pen[action_index] = sev
+            if wild_min is None:
+                wild_min = part_pen
+            else:
+                for action_index, val in part_pen.items():
+                    if val < wild_min[action_index]:
+                        wild_min[action_index] = val
+        if wild_min is not None:
+            for action_index, val in wild_min.items():
+                if val > penalties[action_index]:
+                    penalties[action_index] = val
+
+    opt_parts = _optimal_nonbomb_partitions(before_partitions)
+    if opt_parts:
+        nonbomb_min: dict[int, float] | None = None
+        for partition in opt_parts:
+            part_pen = {action_index: 0.0 for action_index, _, _ in active}
+            for group in partition.groups:
+                if normalize_kind(group.kind) in BOMB_KINDS or normalize_kind(group.kind) == "Single":
+                    continue
+                key = id(group)
+                gc = group_counter_cache.get(key)
+                if gc is None:
+                    gc = Counter(group.cards)
+                    group_counter_cache[key] = gc
+                for action_index, action, action_counter in active:
+                    if _counter_overlap(action_counter, gc) <= 0:
+                        continue
+                    sev = _break_severity_from_counters(group, action, gc, action_counter, profile)
+                    if sev > part_pen[action_index]:
+                        part_pen[action_index] = sev
+            if nonbomb_min is None:
+                nonbomb_min = part_pen
+            else:
+                for action_index, val in part_pen.items():
+                    if val < nonbomb_min[action_index]:
+                        nonbomb_min[action_index] = val
+        if nonbomb_min is not None:
+            for action_index, val in nonbomb_min.items():
+                if val > penalties[action_index]:
+                    penalties[action_index] = val
     return penalties
 
 
@@ -477,17 +729,77 @@ def break_group_penalty_indexed(
     """Exact break penalties using a card-to-action reverse index."""
 
     active_by_card, penalties = prepare_break_group_penalty_index(actions)
-    if not active_by_card:
+    if not active_by_card or not before_partitions:
         return penalties
     group_counter_cache: dict[int, dict[str, int]] = {}
+    # 1) Full max over ALL partitions for natural Bomb / StraightFlush / FourKings.
     for partition in before_partitions:
-        update_break_group_penalty_index(
-            active_by_card,
-            penalties,
-            partition,
-            group_counter_cache,
-            profile,
-        )
+        for group in partition.groups:
+            if normalize_kind(group.kind) not in BOMB_KINDS or _is_wild_group(group):
+                continue
+            update_break_group_penalty_for_group(
+                active_by_card,
+                penalties,
+                group,
+                group_counter_cache,
+                profile=profile,
+            )
+
+    action_ids = list(penalties.keys())
+    # 2) Min over max-wild-asset-tier partitions for wildcard Bomb / StraightFlush.
+    wild_opt_parts = _optimal_wild_asset_partitions(before_partitions)
+    if wild_opt_parts:
+        wild_min: dict[int, float] | None = None
+        for partition in wild_opt_parts:
+            part_pen = {aid: 0.0 for aid in action_ids}
+            for group in partition.groups:
+                if normalize_kind(group.kind) not in BOMB_KINDS or not _is_wild_group(group):
+                    continue
+                update_break_group_penalty_for_group(
+                    active_by_card,
+                    part_pen,
+                    group,
+                    group_counter_cache,
+                    profile=profile,
+                )
+            if wild_min is None:
+                wild_min = part_pen
+            else:
+                for aid, val in part_pen.items():
+                    if val < wild_min[aid]:
+                        wild_min[aid] = val
+        if wild_min is not None:
+            for aid, val in wild_min.items():
+                if val > penalties[aid]:
+                    penalties[aid] = val
+
+    # 3) Min over minimum-step optimal partitions for non-bomb groups.
+    opt_parts = _optimal_nonbomb_partitions(before_partitions)
+    if opt_parts:
+        nonbomb_min: dict[int, float] | None = None
+        for partition in opt_parts:
+            part_pen = {aid: 0.0 for aid in action_ids}
+            for group in partition.groups:
+                gk = normalize_kind(group.kind)
+                if gk in BOMB_KINDS or gk == "Single":
+                    continue
+                update_break_group_penalty_for_group(
+                    active_by_card,
+                    part_pen,
+                    group,
+                    group_counter_cache,
+                    profile=profile,
+                )
+            if nonbomb_min is None:
+                nonbomb_min = part_pen
+            else:
+                for aid, val in part_pen.items():
+                    if val < nonbomb_min[aid]:
+                        nonbomb_min[aid] = val
+        if nonbomb_min is not None:
+            for aid, val in nonbomb_min.items():
+                if val > penalties[aid]:
+                    penalties[aid] = val
     return penalties
 
 
@@ -504,8 +816,8 @@ def prepare_break_group_penalty_table(actions: list[ActionCandidate]) -> tuple[l
 
 def prepare_break_group_penalty_index(
     actions: list[ActionCandidate],
-) -> tuple[dict[str, list[tuple[int, str, int, tuple[tuple[str, int], ...]]]], dict[int, float]]:
-    active_by_card: dict[str, list[tuple[int, str, int, tuple[tuple[str, int], ...]]]] = {}
+) -> tuple[dict[str, list[tuple[int, str, int, tuple[tuple[str, int], ...], str | None]]], dict[int, float]]:
+    active_by_card: dict[str, list[tuple[int, str, int, tuple[tuple[str, int], ...], str | None]]] = {}
     penalties: dict[int, float] = {}
     for action in actions:
         penalties[action.index] = 0.0
@@ -517,6 +829,7 @@ def prepare_break_group_penalty_index(
             normalize_kind(action.kind),
             action.size,
             tuple(action_counter.items()),
+            action.rank,
         )
         for card in action_counter:
             active_by_card.setdefault(card, []).append(entry)
@@ -628,7 +941,7 @@ def update_break_group_penalty_for_group(
     group_size = group.size
     local_seen: set[int] | None = None if seen_action_marks is not None else set()
     for card in group_counter:
-        for action_index, action_kind, action_size, action_items in active_by_card.get(card, ()):
+        for action_index, action_kind, action_size, action_items, action_rank in active_by_card.get(card, ()):
             if seen_action_marks is not None:
                 if seen_action_marks.get(action_index) == stamp:
                     continue
@@ -646,6 +959,8 @@ def update_break_group_penalty_for_group(
                 action_size,
                 action_items,
                 profile,
+                group_rank=group.rank,
+                action_rank=action_rank,
             )
             if severity > penalties[action_index]:
                 penalties[action_index] = severity
@@ -660,19 +975,24 @@ def pass_pressure_penalty(ctx: RetrievalContext) -> float:
 
 
 def short_opponent_pressure(ctx: RetrievalContext) -> float:
-    """Pressure to avoid letting an opponent with 1-2 cards escape."""
+    """Pressure to avoid letting an opponent with <=5 cards escape.
+
+    ``ctx.public_counts`` is ordered relative to the actor:
+    ``(me, next_opponent, partner, prev_opponent)``.
+    """
 
     best = 0.0
-    for seat, left in enumerate(ctx.public_counts):
-        if seat == ctx.my_seat or left <= 0:
-            continue
-        if (seat % 2) == (ctx.my_seat % 2):
+    for rel_seat in (1, 3):
+        left = ctx.public_counts[rel_seat]
+        if left <= 0:
             continue
         if left == 1:
             best = max(best, 1.0)
         elif left == 2:
-            best = max(best, 0.75)
+            best = max(best, 0.80)
         elif left <= 4:
+            best = max(best, 0.55)
+        elif left == 5:
             best = max(best, 0.35)
     return best
 
@@ -698,13 +1018,31 @@ def escape_risk_penalty_from_current_control(
     control = current_control_score / 100.0
     if normalize_kind(ctx.current_kind) == "Lead":
         needed = 0.55
-    else:
-        needed = 0.45
+        risk = p * max(0.0, needed - control)
+        next_opp = int(ctx.public_counts[1]) if len(ctx.public_counts) > 1 else 0
+        if next_opp in (1, 2) and action.size == next_opp and normalize_kind(action.kind) not in BOMB_KINDS:
+            act_strength = (
+                rank_strength(action.rank, ctx.cur_rank, ctx.remaining_detail)
+                if action.rank
+                else 0.0
+            )
+            if act_strength < 0.78:
+                risk += 3.2 * (0.78 - act_strength)
+        return risk
+    needed = 0.45
     return p * max(0.0, needed - control)
 
 
 def teammate_overcall_penalty(action: ActionCandidate, ctx: RetrievalContext) -> float:
-    """Cost for beating a trick currently held by partner."""
+    """Dynamic cost for beating a trick currently held by partner.
+
+    Scales by partner remaining cards, trick rank strength, and actor race lead:
+    - Partner <= 5 cards: hard protect (1.25 / 1.50 bomb) so partner can finish.
+    - Partner 6..9 cards: protect unless actor is clearly faster on a small card.
+    - Partner >= 10 cards: low cost (0.20) on small cards (<=0.45) to encourage
+      smooth 顺牌, moderate (0.55) on mid cards, high (1.15) on K/A/Level/Joker/Bomb.
+    Immediate-finish plays are zeroed upstream in StructuralCandidateRanker.
+    """
 
     if action.kind == "PASS" or not ctx.current_kind or ctx.current_kind == "Lead":
         return 0.0
@@ -713,9 +1051,35 @@ def teammate_overcall_penalty(action: ActionCandidate, ctx: RetrievalContext) ->
     teammate = (ctx.my_seat + 2) % 4
     if int(ctx.last_player) != teammate:
         return 0.0
-    if action.kind in BOMB_KINDS:
+    my_cards = int(ctx.public_counts[0])
+    partner_cards = int(ctx.public_counts[2])
+    cur_kind = normalize_kind(ctx.current_kind)
+    if cur_kind in BOMB_KINDS:
+        trick_strength = 1.0
+    elif ctx.current_rank:
+        trick_strength = rank_strength(ctx.current_rank, ctx.cur_rank, ctx.remaining_detail)
+    else:
+        trick_strength = 0.5
+    is_bomb = normalize_kind(action.kind) in BOMB_KINDS
+    if partner_cards <= 5:
+        return 1.50 if is_bomb else 1.25
+    if partner_cards <= 9:
+        if is_bomb:
+            return 1.35
+        if my_cards > 0 and my_cards <= partner_cards - 3 and trick_strength <= 0.45:
+            return 0.35
+        return 0.90 if trick_strength <= 0.65 else 1.15
+    if is_bomb:
         return 1.25
-    return 1.0
+    if trick_strength <= 0.45:
+        base = 0.20
+    elif trick_strength <= 0.72:
+        base = 0.55
+    else:
+        base = 1.15
+    if my_cards > 0 and my_cards <= partner_cards - 4 and my_cards <= 10:
+        base *= 0.50
+    return base
 
 
 def score_partition(
@@ -755,6 +1119,7 @@ class PartitionScorer:
         self.unknown_total = _unknown_total(ctx)
         self.higher_unknown_cache: dict[tuple[str | None, bool], int] = {}
         self.pressure_values = tuple(pressure(ctx, kind) for kind in RETAKE_KINDS)
+        self.top_nonbomb_idx = max(range(7), key=lambda idx: self.pressure_values[idx])
         self.primary_pressure_cache: dict[str | None, tuple[float, ...]] = {None: self.pressure_values}
         self.pressure_by_kind = dict(zip(RETAKE_KINDS, self.pressure_values))
         self._native_weight_values = [weights.hand_count, weights.card_value, weights.retake, weights.residue]
@@ -806,7 +1171,9 @@ class PartitionScorer:
         return cached
 
     def _same_kind_control_normalized(self, group: CardGroup, group_kind: str, target_kind: str) -> float:
-        if group_kind != target_kind:
+        if group_kind in BOMB_KINDS and target_kind in BOMB_KINDS:
+            pass
+        elif group_kind != target_kind:
             return 0.0
         ctx = self.ctx
         if group_kind in {"Single", "Pair", "Triple", "TriplePlus"}:
@@ -867,7 +1234,10 @@ class PartitionScorer:
 
     def _controls_for_group(self, group: CardGroup) -> tuple[float, ...]:
         group_kind = normalize_kind(group.kind)
-        current_idx = RETAKE_KIND_INDEX.get(self.current_kind, -1) if self.has_current_rank else -1
+        if self.has_current_rank:
+            current_idx = 7 if self.current_kind in BOMB_KINDS else RETAKE_KIND_INDEX.get(self.current_kind, -1)
+        else:
+            current_idx = -1
         single = pair = triple = triple_plus = straight = straight_pair = straight_triple = bomb = 0.0
 
         if group_kind == "Single" and current_idx != 0:
@@ -884,24 +1254,25 @@ class PartitionScorer:
             straight_pair = self._same_kind_control_normalized(group, group_kind, group_kind)
         elif group_kind == "StraightTriple" and current_idx != 6:
             straight_triple = self._same_kind_control_normalized(group, group_kind, group_kind)
-        elif group_kind == "Bomb" and current_idx != 7:
-            bomb = self._same_kind_control_normalized(group, group_kind, group_kind)
+        elif group_kind in BOMB_KINDS and current_idx != 7:
+            bomb = self._same_kind_control_normalized(group, group_kind, "Bomb")
 
-        if group_kind in BOMB_KINDS:
+        if group_kind in BOMB_KINDS and (current_idx < 0 or current_idx == 7):
             cover = self._bomb_cover_control_normalized(group, group_kind, "Single")
-            if current_idx != 0:
+            top_idx = self.top_nonbomb_idx
+            if top_idx == 0:
                 single = max(single, cover)
-            if current_idx != 1:
+            elif top_idx == 1:
                 pair = max(pair, cover)
-            if current_idx != 2:
+            elif top_idx == 2:
                 triple = max(triple, cover)
-            if current_idx != 3:
+            elif top_idx == 3:
                 triple_plus = max(triple_plus, cover)
-            if current_idx != 4:
+            elif top_idx == 4:
                 straight = max(straight, cover)
-            if current_idx != 5:
+            elif top_idx == 5:
                 straight_pair = max(straight_pair, cover)
-            if current_idx != 6:
+            elif top_idx == 6:
                 straight_triple = max(straight_triple, cover)
 
         if current_idx >= 0:

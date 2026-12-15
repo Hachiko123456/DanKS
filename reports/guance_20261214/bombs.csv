@@ -1,0 +1,133 @@
+﻿id,game_id,idx,trick,who,cards,phase,kind,counter,next_idx,top,next_team,next_self,next_exists,finished
+1717,game-0001,15,1,友,S8 S8 H8 C8,早,4,,,True,True,True,True,False
+1717,game-0001,24,2,左,S5 H5 HQ D5,早,4,,,True,True,True,True,False
+1717,game-0001,31,3,友,H9 H9 D9 C9,早,4,,,True,True,True,True,False
+1717,game-0001,48,5,左,H6 H6 D6 C6,中,4,,,True,True,True,True,False
+1717,game-0001,53,6,我,S5 C5 C5 D5,中,4,,,True,True,True,True,False
+1717,game-0001,71,9,友,HK HK DK CK,晚,4,,,True,True,True,True,False
+1719,game-0002,17,1,右,S3 S3 H2 D3,早,4,,,True,True,True,True,False
+1719,game-0002,35,3,左,S9 S9 D9 D9,中,4,,,True,True,True,True,False
+1719,game-0002,49,5,右,HA H10 HJ HQ HK,晚,同花顺,,,True,True,True,True,False
+1719,game-0002,56,6,我,S6 H2 C6 C6,晚,4,,,True,True,True,True,False
+1719,game-0002,64,7,左,S4 S4 H4 C4 D4,晚,5,,,True,False,False,False,True
+1721,game-0003,58,8,右,H8 H9 H10 HJ H5,晚,同花顺,,,True,True,False,True,True
+1721,game-0003,65,9,左,S6 S6 H6 H6,晚,4,,,True,True,True,True,False
+1721,game-0003,71,10,左,SA S10 SJ SQ SK,晚,同花顺,,,True,True,True,True,False
+1723,game-0004,18,1,我,H3 H4 C3 D3,早,4,,,True,True,True,True,False
+1723,game-0004,35,3,右,S10 H10 H10 C10,中,4,我,38,False,True,False,True,False
+1723,game-0004,38,3,我,SQ H4 HQ DQ,中,4,左,41,False,False,False,True,False
+1723,game-0004,41,3,左,SA SA DA CA,中,4,,,True,True,True,True,False
+1723,game-0004,48,4,友,S6 D6 D6 C6,中,4,,,True,True,True,True,False
+1723,game-0004,78,9,友,S9 S9 D9 C9,晚,4,,,True,True,True,True,False
+1725,game-0005,9,0,右,S4 H3 C4 C4,早,4,我,12,False,True,True,True,False
+1725,game-0005,12,0,我,S5 H3 H5 C5,早,4,右,13,False,False,False,True,False
+1725,game-0005,13,0,右,SK DK CK CK,早,4,,,True,True,True,True,False
+1725,game-0005,39,3,左,D6 D6 C6 C6,中,4,友,42,False,False,False,True,False
+1725,game-0005,42,3,友,H6 H7 H8 H9 H10,中,同花顺,,,True,True,True,True,False
+1725,game-0005,64,7,我,HQ HQ DQ DQ,晚,4,,,True,True,True,True,False
+1727,game-0006,15,1,我,S3 H3 H3 D3,早,4,左,18,False,True,False,True,False
+1727,game-0006,18,1,左,H9 D9 D9 S9 S9,早,5,友,21,False,False,False,True,False
+1727,game-0006,21,1,友,C5 C6 HQ C8 C9,早,同花顺,,,True,True,True,True,False
+1727,game-0006,63,7,我,S5 S5 H5 C5 D5,晚,5,,,True,True,True,True,False
+1727,game-0006,69,8,友,D8 C8 S8 S8,晚,4,,,True,True,True,True,False
+1729,game-0007,5,0,左,S7 D7 D7 C7,早,4,,,True,True,True,True,False
+1729,game-0007,30,3,我,S2 C2 D2 D2,中,4,,,True,True,True,True,False
+1729,game-0007,41,4,左,S10 D10 C10 C10,中,4,我,42,False,True,False,True,False
+1729,game-0007,42,4,我,S5 S5 H5 C5 D5,中,5,右,43,False,False,False,True,False
+1729,game-0007,43,4,右,C8 C9 H9 CJ CQ,中,同花顺,,,True,True,True,True,False
+1729,game-0007,56,6,友,S3 H3 D3 D3,晚,4,,,True,True,True,True,False
+1729,game-0007,64,7,友,H6 D6 C6 C6,晚,4,,,True,True,True,True,False
+1731,game-0008,12,1,友,S5 S5 H5 C5,早,4,,,True,True,True,True,False
+1731,game-0008,30,3,我,S3 H3 D3 D3,中,4,,,True,True,True,True,False
+1731,game-0008,46,5,我,HJ HQ CJ DJ,中,4,,,True,True,True,True,False
+1731,game-0008,60,7,友,H7 D7 C7 C7,晚,4,,,True,True,True,True,False
+1731,game-0008,68,9,友,S9 S9 H9 D9 D9 C9,晚,6,,,True,True,False,True,True
+1731,game-0008,75,11,我,H10 HQ C10 D10,晚,4,,,True,False,False,False,True
+1733,game-0009,9,0,左,H9 H9 C9 C9,早,4,,,True,True,True,True,False
+1733,game-0009,16,1,友,SJ HJ DJ DJ,早,4,左,17,False,False,False,True,False
+1733,game-0009,17,1,左,SA HA HA CA CA,早,5,,,True,True,True,True,False
+1733,game-0009,37,4,左,SQ SQ DQ CQ,中,4,,,True,True,True,True,False
+1733,game-0009,46,5,我,S10 H8 H10 D10,中,4,左,49,False,False,False,True,False
+1733,game-0009,49,5,左,D3 D4 D5 D6 D7,中,同花顺,,,True,True,False,True,True
+1733,game-0009,54,6,友,S3 S3 H3 H3 C3,晚,5,,,True,True,True,True,False
+1735,game-0010,7,0,左,S8 S8 H8 C8,早,4,友,10,False,False,False,True,False
+1735,game-0010,10,0,友,SA DA DA CA,早,4,,,True,True,True,True,False
+1735,game-0010,35,2,左,S6 S6 H9 D6,中,4,,,True,True,True,True,False
+1735,game-0010,48,3,我,S3 H3 C3 D3,中,4,右,49,False,False,False,True,False
+1735,game-0010,49,3,右,S7 S7 H7 C7,中,4,,,True,True,True,True,False
+1735,game-0010,66,5,友,D3 D4 D5 D6 D7,中,同花顺,,,True,True,True,True,False
+1735,game-0010,71,6,左,S10 S10 D10 C10,晚,4,友,74,False,False,False,True,False
+1735,game-0010,74,6,友,H9 C4 C6 C7 C8,晚,同花顺,,,True,True,True,True,False
+1735,game-0010,92,9,右,SA S2 S3 S4 S5,晚,同花顺,,,True,True,True,True,False
+1737,game-0011,21,1,我,S2 H2 H9 D2,早,4,,,True,True,True,True,False
+1737,game-0011,40,3,左,S7 H7 H7 D7 D7 C7,中,6,,,True,True,True,True,False
+1737,game-0011,45,4,我,SK SK HK CK,晚,4,,,True,True,True,True,False
+1737,game-0011,53,5,我,SA SA HA H9 DA,晚,5,,,True,True,False,True,True
+1737,game-0011,60,6,友,S6 H6 C6 C6,晚,4,,,True,True,True,True,False
+1737,game-0011,63,7,友,S8 S8 H8 D8,晚,4,,,True,False,False,False,True
+1739,game-0012,40,5,友,S7 S7 D7 D7,中,4,左,41,False,False,False,True,False
+1739,game-0012,41,5,左,S8 S8 H8 C8,中,4,友,44,False,True,False,True,False
+1739,game-0012,44,5,友,S9 H9 C9 C9,中,4,右,47,False,False,False,True,False
+1739,game-0012,47,5,右,SK HJ HK DK CK CK,中,6,,,True,True,True,True,False
+1739,game-0012,69,11,友,HJ DA D10 DJ DK,晚,同花顺,,,True,True,False,True,True
+1739,game-0012,80,14,我,H6 H7 H8 H9 H10,晚,同花顺,,,True,True,True,True,False
+1741,game-0013,34,3,左,SJ HJ DJ CJ,中,4,友,37,False,False,False,True,False
+1741,game-0013,37,3,友,HK DK DK CK,中,4,,,True,True,True,True,False
+1741,game-0013,48,4,右,H3 H3 D3 C3,中,4,友,49,False,True,False,True,False
+1741,game-0013,49,4,友,S7 H7 D7 C7,中,4,左,50,False,False,False,True,False
+1741,game-0013,50,4,左,H5 D6 D7 D9 D10,中,同花顺,,,True,True,True,True,False
+1741,game-0013,59,5,我,S9 H9 C9 C9,晚,4,,,True,True,True,True,False
+1741,game-0013,68,6,右,SJ H5 DJ CJ,晚,4,,,True,True,False,True,True
+1743,game-0014,48,6,我,SA HA DA DA,中,4,右,49,False,True,True,True,False
+1743,game-0014,49,6,右,HA H2 H3 H4 H5,中,同花顺,我,52,False,False,False,True,False
+1743,game-0014,52,6,我,H5 H6 H7 H8 H9,中,同花顺,,,True,True,True,True,False
+1743,game-0014,57,7,右,SJ HJ DJ DJ,中,4,,,True,True,True,True,False
+1743,game-0014,62,8,友,S7 S7 H7 C7,晚,4,,,True,True,True,True,False
+1743,game-0014,73,10,左,C5 C6 C7 C8 C9,晚,同花顺,,,True,True,True,True,False
+1745,game-0015,8,1,友,S10 H10 H10 C10,早,4,左,9,False,False,False,True,False
+1745,game-0015,9,1,左,HA DA CA SA,早,4,,,True,True,True,True,False
+1745,game-0015,38,3,我,S3 D3 D3 C3,中,4,右,39,False,False,False,True,False
+1745,game-0015,39,3,右,S4 H4 HJ D4,中,4,,,True,True,True,True,False
+1745,game-0015,54,6,我,S8 H8 H8 C8,晚,4,左,57,False,False,False,True,False
+1745,game-0015,57,6,左,H2 D2 D2 C2 S2,晚,5,,,True,True,True,True,False
+1745,game-0015,66,7,右,HJ D5 D5 C5,晚,4,,,True,True,True,True,False
+1745,game-0015,75,9,右,SK SK HK HK DK,晚,5,,,True,True,True,True,False
+1747,game-0016,21,1,友,S4 H4 D4 C4,中,4,,,True,True,True,True,False
+1747,game-0016,31,2,我,S10 H10 C10 D10,中,4,,,True,True,True,True,False
+1747,game-0016,42,3,左,H9 DA D2 D3 D5,晚,同花顺,友,45,False,False,False,True,False
+1747,game-0016,45,3,友,C9 C10 CJ CQ CK,晚,同花顺,,,True,True,True,True,False
+1747,game-0016,52,4,右,S2 S4 S5 S6 H9,晚,同花顺,,,True,True,True,True,False
+1747,game-0016,57,5,我,S3 S3 H3 C3 C3,晚,5,,,True,False,False,False,True
+1749,game-0017,6,0,友,S3 H3 H3 C3,早,4,,,True,True,True,True,False
+1749,game-0017,16,1,我,S3 C3 D3 D3,早,4,左,19,False,False,False,True,False
+1749,game-0017,19,1,左,SJ HJ DJ CJ,早,4,,,True,True,True,True,False
+1749,game-0017,44,5,我,SQ HQ CQ CQ DQ DQ,中,6,,,True,True,True,True,False
+1749,game-0017,64,8,右,S9 H9 D9 C9,晚,4,,,True,True,True,True,False
+1749,game-0017,70,10,右,SA H2 DA DA,晚,4,,,True,False,False,False,True
+1751,game-0018,26,3,右,H2 D2 D2 C2,早,4,友,27,False,False,False,True,False
+1751,game-0018,27,3,友,SA HA HA CA CA,早,5,,,True,True,True,True,False
+1751,game-0018,47,6,友,D8 D9 D10 DJ DQ,中,同花顺,,,True,True,True,True,False
+1751,game-0018,64,9,左,H9 C2 C3 C5 C6,晚,同花顺,,,True,True,True,True,False
+1751,game-0018,72,10,我,SK HK DK DK,晚,4,,,True,True,True,True,False
+1751,game-0018,84,13,右,S4 H4 D4 C4,晚,4,,,True,True,True,True,False
+1753,game-0019,30,3,左,S10 D10 D10 C10,中,4,,,True,True,True,True,False
+1753,game-0019,37,4,友,HK HK SK SK,中,4,,,True,True,True,True,False
+1753,game-0019,47,5,我,S7 S7 H7 HJ,中,4,,,True,True,True,True,False
+1753,game-0019,56,6,右,S2 S2 D2 C2,中,4,友,57,False,False,False,True,False
+1753,game-0019,57,6,友,H5 D5 C5 S5 S5,中,5,,,True,True,True,True,False
+1753,game-0019,65,7,友,HA DA CA SA SA,晚,5,,,True,True,True,True,False
+1753,game-0019,72,8,右,S6 H6 D6 D6 C6,晚,5,,,True,True,True,True,False
+1753,game-0019,86,12,左,H5 H7 H8 H9 HJ,晚,同花顺,,,True,False,False,False,True
+1755,game-0020,12,1,友,S4 S4 H4 H4,早,4,,,True,True,True,True,False
+1755,game-0020,21,3,左,S3 H3 H3 D3,早,4,,,True,True,True,True,False
+1755,game-0020,53,8,左,S9 H9 H9 C9 C9 D9,中,6,,,True,True,False,True,True
+1755,game-0020,66,10,右,HJ D5 C5 C5,晚,4,我,68,False,False,False,True,False
+1755,game-0020,68,10,我,SK SK DK DK CK,晚,5,,,True,True,True,True,False
+1755,game-0020,74,11,我,HJ C2 C3 C4 C6,晚,同花顺,,,True,True,True,True,False
+1755,game-0020,80,12,右,S8 H8 H8 C8,晚,4,,,True,True,True,True,False
+1757,game-0021,11,0,左,S2 C2 C2 D2,早,4,,,True,True,True,True,False
+1757,game-0021,17,1,右,H10 HJ DJ CJ,早,4,,,True,True,True,True,False
+1757,game-0021,54,6,友,S7 S7 H7 D7 C7,中,5,右,57,False,False,False,True,False
+1757,game-0021,57,6,右,S10 S10 D10 C10 C10,晚,5,,,True,True,True,True,False
+1757,game-0021,75,11,我,S4 D4 D4 C4 C4,晚,5,,,True,True,True,True,False
+1757,game-0021,80,12,左,H9 H9 D9 H10,晚,4,,,True,True,True,True,False

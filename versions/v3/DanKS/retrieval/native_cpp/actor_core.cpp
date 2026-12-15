@@ -132,18 +132,19 @@ double pressure_for(
     const std::array<int, 4>& public_counts,
     int my_seat
 ) {
+    (void)my_seat;
     const int target_size = action_type_size_for(kind);
     if (target_size <= 0) {
         return 0.0;
     }
     double best = 0.0;
-    for (int seat = 0; seat < 4; ++seat) {
-        const int left = public_counts[seat];
-        if (seat == my_seat || (seat % 2) == (my_seat % 2) || left <= 0) {
+    // public_counts is ordered relative to actor: (me, next_opp, partner, prev_opp).
+    constexpr std::array<std::pair<int, double>, 2> kOpponents = {{{1, 1.0}, {3, 0.7}}};
+    for (const auto& [rel_seat, position] : kOpponents) {
+        const int left = public_counts[rel_seat];
+        if (left <= 0) {
             continue;
         }
-        const int distance = (seat - my_seat + 4) % 4;
-        const double position = distance == 1 ? 1.0 : distance == 2 ? 0.45 : distance == 3 ? 0.7 : 0.0;
         const double count_match = std::exp(-std::abs(left - target_size) / 1.5);
         const double threat = std::min(1.0, 10.0 / std::max(1.0, static_cast<double>(left)));
         best = std::max(best, count_match * position * threat);
@@ -152,17 +153,21 @@ double pressure_for(
 }
 
 double short_opponent_pressure_for(const std::array<int, 4>& public_counts, int my_seat) {
+    (void)my_seat;
     double best = 0.0;
-    for (int seat = 0; seat < 4; ++seat) {
-        const int left = public_counts[seat];
-        if (seat == my_seat || (seat % 2) == (my_seat % 2) || left <= 0) {
+    // public_counts is ordered relative to actor: (me, next_opp, partner, prev_opp).
+    for (int rel_seat : {1, 3}) {
+        const int left = public_counts[rel_seat];
+        if (left <= 0) {
             continue;
         }
         if (left == 1) {
             best = std::max(best, 1.0);
         } else if (left == 2) {
-            best = std::max(best, 0.75);
+            best = std::max(best, 0.80);
         } else if (left <= 4) {
+            best = std::max(best, 0.55);
+        } else if (left == 5) {
             best = std::max(best, 0.35);
         }
     }
@@ -184,6 +189,10 @@ std::vector<std::array<double, 6>> batch_action_static_features(
     const bool is_lead = current_kind == "Lead";
     const double short_pressure = short_opponent_pressure_for(public_counts, my_seat);
     const int teammate = (my_seat + 2) % 4;
+    static const std::string kNormalRanks = "23456789TJQKA";
+    const std::string wild_card = (cur_rank.size() == 1 && kNormalRanks.find(cur_rank[0]) != std::string::npos)
+        ? ("H" + cur_rank)
+        : std::string();
     for (const auto& item : actions) {
         const auto kind = item[0].cast<std::string>();
         const auto cards = item[1].cast<std::vector<std::string>>();
@@ -239,22 +248,75 @@ std::vector<std::array<double, 6>> batch_action_static_features(
             }
         }
 
+        int wild_used = 0;
+        if (!wild_card.empty()) {
+            for (const auto& card : cards) {
+                if (card == wild_card) {
+                    ++wild_used;
+                }
+            }
+        }
         double spend = 0.0;
         if (!pass) {
+            const int my_cards = public_counts[0] > 0 ? public_counts[0] : 14;
+            const double wild_scale = 0.35 + 0.90 * std::min(1.0, std::max(0.0, (static_cast<double>(my_cards) - 6.0) / 14.0));
             if (kind == "FourKings") spend = 2.5;
-            else if (kind == "StraightFlush") spend = 1.8;
-            else if (kind == "Bomb") spend = 1.0 + std::max(0, size - 4) * 0.25;
-            else if (kind == "Single") spend = std::max(0.0, action_strength - 0.72);
-            else if (kind == "Pair") spend = std::max(0.0, action_strength - 0.78) * 1.2;
+            else if (kind == "StraightFlush") spend = 1.8 + 0.20 * wild_used;
+            else if (kind == "Bomb") spend = 1.0 + std::max(0, size - 4) * 0.25 + 0.20 * wild_used;
+            else if (kind == "Single") spend = std::max(0.0, action_strength - 0.72) + wild_scale * wild_used;
+            else if (kind == "Pair") spend = std::max(0.0, action_strength - 0.78) * 1.2 + wild_scale * wild_used;
+            else spend = wild_scale * wild_used;
         }
         double escape = 0.0;
         if (short_pressure > 0.0) {
-            if (pass) escape = short_pressure;
-            else escape = short_pressure * std::max(0.0, (is_lead ? 0.55 : 0.45) - current_control / 100.0);
+            if (pass) {
+                escape = short_pressure;
+            } else {
+                escape = short_pressure * std::max(0.0, (is_lead ? 0.55 : 0.45) - current_control / 100.0);
+                if (is_lead && !bomb) {
+                    const int next_opp = public_counts[1];
+                    if ((next_opp == 1 || next_opp == 2) && size == next_opp && action_strength < 0.78) {
+                        escape += 3.2 * (0.78 - action_strength);
+                    }
+                }
+            }
         }
         double overcall = 0.0;
         if (!pass && !is_lead && last_player == teammate) {
-            overcall = bomb ? 1.25 : 1.0;
+            const int my_cards = public_counts[0];
+            const int partner_cards = public_counts[2];
+            double trick_strength = 0.5;
+            if (is_bomb_kind(current_kind)) {
+                trick_strength = 1.0;
+            } else if (!current_rank.empty()) {
+                trick_strength = rank_strength_for(current_rank, cur_rank, remaining_rj);
+            }
+            if (partner_cards <= 5) {
+                overcall = bomb ? 1.50 : 1.25;
+            } else if (partner_cards <= 9) {
+                if (bomb) {
+                    overcall = 1.35;
+                } else if (my_cards > 0 && my_cards <= partner_cards - 3 && trick_strength <= 0.45) {
+                    overcall = 0.35;
+                } else {
+                    overcall = trick_strength <= 0.65 ? 0.90 : 1.15;
+                }
+            } else {
+                if (bomb) {
+                    overcall = 1.25;
+                } else {
+                    double base = 1.15;
+                    if (trick_strength <= 0.45) {
+                        base = 0.20;
+                    } else if (trick_strength <= 0.72) {
+                        base = 0.55;
+                    }
+                    if (my_cards > 0 && my_cards <= partner_cards - 4 && my_cards <= 10) {
+                        base *= 0.50;
+                    }
+                    overcall = base;
+                }
+            }
         }
         out.push_back({rank_score, current_control, lead_action, spend, escape, overcall});
     }
@@ -270,6 +332,7 @@ std::vector<double> batch_break_group_penalties(
 ) {
     struct ActionRecord {
         std::string kind;
+        std::string rank;
         std::array<unsigned char, 54> counts{};
         int size = 0;
     };
@@ -279,48 +342,217 @@ std::vector<double> batch_break_group_penalties(
         ActionRecord record;
         record.kind = item[0].cast<std::string>();
         const auto cards = item[1].cast<std::vector<std::string>>();
+        record.rank = py::len(item) >= 3 ? item[2].cast<std::string>() : std::string();
         record.size = static_cast<int>(cards.size());
         for (const auto& card : cards) record.counts[index_for(card)] += 1;
         action_records.push_back(std::move(record));
     }
     std::vector<double> penalties(actions.size(), 0.0);
-    for (const auto& partition : partitions) {
+    if (partitions.empty() || action_records.empty()) {
+        return penalties;
+    }
+
+    auto pair_base_it = base_by_kind.find("Pair");
+    const double pair_base = pair_base_it == base_by_kind.end() ? 2.0 : pair_base_it->second;
+
+    auto compute_group_severity = [&](
+        const std::string& group_kind,
+        const std::string& group_rank,
+        const std::vector<std::string>& cards,
+        const std::array<unsigned char, 54>& group_counts,
+        const ActionRecord& action
+    ) -> double {
+        const int group_size = static_cast<int>(cards.size());
+        int overlap = 0;
+        for (int card_idx = 0; card_idx < 54; ++card_idx) {
+            overlap += std::min(action.counts[card_idx], group_counts[card_idx]);
+        }
+        if (overlap <= 0) return 0.0;
+        const bool same_cards = overlap == group_size && overlap == action.size;
+        if (same_cards && action.kind == group_kind) {
+            return 0.0;
+        }
+        if (is_bomb_kind(action.kind) && !is_bomb_kind(group_kind)) {
+            return 0.0;
+        }
+        if (group_kind == "Bomb" && action.kind == "Bomb" && !group_rank.empty() &&
+            action.rank == group_rank) {
+            int natural_in_group = 0;
+            for (const auto& c : cards) {
+                if (rank_for(c) == group_rank) ++natural_in_group;
+            }
+            if (action.size >= std::max(4, natural_in_group)) {
+                return 0.0;
+            }
+        }
+        if (group_kind == "Bomb" && is_bomb_kind(action.kind) && overlap == group_size) {
+            return 0.0;
+        }
+        if (group_kind == "Bomb" && group_size <= 5 &&
+            (action.kind == "StraightFlush" || action.kind == "FourKings")) {
+            return 0.0;
+        }
+        if (group_kind == "StraightFlush" &&
+            (action.kind == "StraightFlush" || action.kind == "FourKings")) {
+            return 0.0;
+        }
+        if (group_kind == "StraightFlush" && action.kind == "Bomb") {
+            if (action.size >= 6) {
+                return 0.0;
+            }
+            return straight_flush_to_bomb;
+        }
+        if (same_cards) {
+            return 0.15;
+        }
+        const auto base_it = base_by_kind.find(group_kind);
+        double base = base_it == base_by_kind.end() ? 0.0 : base_it->second;
+        if (is_bomb_kind(group_kind) && !is_bomb_kind(action.kind)) {
+            if (group_kind == "Bomb") {
+                const double bomb_step = std::max(bomb_break_size_bonus, 6.0);
+                base += std::max(0, group_size - 4) * bomb_step;
+            } else if (group_kind == "StraightFlush") {
+                base += std::max(0, group_size - 5) * 1.6;
+            }
+            const double fraction = static_cast<double>(overlap) / group_size;
+            return base * (0.78 + 0.22 * fraction);
+        }
+        if (group_kind == "TriplePlus" && !group_rank.empty()) {
+            int core_natural = 0;
+            for (const auto& c : cards) {
+                if (rank_for(c) == group_rank) ++core_natural;
+            }
+            if (core_natural == 3) {
+                bool touches_core = false;
+                for (int card_idx = 0; card_idx < 54; ++card_idx) {
+                    if (action.counts[card_idx] > 0 && group_counts[card_idx] > 0) {
+                        if (rank_for(kCards[card_idx]) == group_rank) {
+                            touches_core = true;
+                            break;
+                        }
+                    }
+                }
+                if (!touches_core) {
+                    base = std::min(base, pair_base);
+                }
+            }
+        }
+        if (group_kind == "Bomb") base += (group_size - 4) * bomb_break_size_bonus;
+        if (group_kind == "Straight" || group_kind == "StraightPair" ||
+            group_kind == "StraightTriple" || group_kind == "StraightFlush") {
+            base += (group_size - 5) * 1.6;
+        }
+        const double fraction = static_cast<double>(overlap) / group_size;
+        return base * (0.55 + 0.45 * fraction);
+    };
+
+    // 1) Full max across ALL partitions for natural Bomb / StraightFlush / FourKings.
+    std::size_t min_steps = partitions[0].size();
+    std::vector<int> wild_tiers(partitions.size(), 0);
+    int max_wild_tier = 0;
+    for (std::size_t p_idx = 0; p_idx < partitions.size(); ++p_idx) {
+        const auto& partition = partitions[p_idx];
+        if (partition.size() < min_steps) min_steps = partition.size();
+        int w_tier = 0;
         for (const auto& group : partition) {
             const auto group_kind = group[0].cast<std::string>();
-            if (group_kind == "Single") continue;
+            if (!is_bomb_kind(group_kind)) continue;
+            const bool is_wild_group = py::len(group) >= 4 && group[3].cast<int>() != 0;
+            if (is_wild_group) {
+                w_tier += (group_kind == "StraightFlush") ? 2 : 1;
+                continue;
+            }
             const auto cards = group[1].cast<std::vector<std::string>>();
-            const int group_size = static_cast<int>(cards.size());
+            const std::string group_rank = py::len(group) >= 3 ? group[2].cast<std::string>() : std::string();
             std::array<unsigned char, 54> group_counts{};
             for (const auto& card : cards) group_counts[index_for(card)] += 1;
             for (std::size_t action_idx = 0; action_idx < action_records.size(); ++action_idx) {
                 const auto& action = action_records[action_idx];
                 if (action.kind == "PASS" || action.size == 0) continue;
-                int overlap = 0;
-                for (int card_idx = 0; card_idx < 54; ++card_idx) {
-                    overlap += std::min(action.counts[card_idx], group_counts[card_idx]);
-                }
-                if (overlap <= 0) continue;
-                const bool same_cards = overlap == group_size && overlap == action.size;
-                double severity = 0.0;
-                if (same_cards && action.kind == group_kind) {
-                    severity = 0.0;
-                } else if (group_kind == "StraightFlush" && action.kind == "Bomb") {
-                    severity = straight_flush_to_bomb;
-                } else if (same_cards) {
-                    severity = 0.15;
-                } else {
-                    const auto base_it = base_by_kind.find(group_kind);
-                    double base = base_it == base_by_kind.end() ? 0.0 : base_it->second;
-                    if (group_kind == "Bomb") base += (group_size - 4) * bomb_break_size_bonus;
-                    if (group_kind == "Straight" || group_kind == "StraightPair" ||
-                        group_kind == "StraightTriple" || group_kind == "StraightFlush") {
-                        base += (group_size - 5) * 1.6;
-                    }
-                    const double fraction = static_cast<double>(overlap) / group_size;
-                    severity = base * (0.55 + 0.45 * fraction);
-                }
-                penalties[action_idx] = std::max(penalties[action_idx], severity);
+                const double sev = compute_group_severity(group_kind, group_rank, cards, group_counts, action);
+                penalties[action_idx] = std::max(penalties[action_idx], sev);
             }
+        }
+        wild_tiers[p_idx] = w_tier;
+        if (w_tier > max_wild_tier) max_wild_tier = w_tier;
+    }
+
+    // 2) Min across highest-wild-asset-tier partitions (capped at 4) for wildcard Bomb/SF.
+    if (max_wild_tier > 0) {
+        bool has_wopt = false;
+        std::vector<double> wild_min(actions.size(), 0.0);
+        int wopt_seen = 0;
+        for (std::size_t p_idx = 0; p_idx < partitions.size(); ++p_idx) {
+            if (wild_tiers[p_idx] != max_wild_tier) continue;
+            if (wopt_seen >= 4) break;
+            ++wopt_seen;
+            std::vector<double> part_pen(actions.size(), 0.0);
+            for (const auto& group : partitions[p_idx]) {
+                const auto group_kind = group[0].cast<std::string>();
+                const bool is_wild_group = py::len(group) >= 4 && group[3].cast<int>() != 0;
+                if (!is_bomb_kind(group_kind) || !is_wild_group) continue;
+                const auto cards = group[1].cast<std::vector<std::string>>();
+                const std::string group_rank = py::len(group) >= 3 ? group[2].cast<std::string>() : std::string();
+                std::array<unsigned char, 54> group_counts{};
+                for (const auto& card : cards) group_counts[index_for(card)] += 1;
+                for (std::size_t action_idx = 0; action_idx < action_records.size(); ++action_idx) {
+                    const auto& action = action_records[action_idx];
+                    if (action.kind == "PASS" || action.size == 0) continue;
+                    const double sev = compute_group_severity(group_kind, group_rank, cards, group_counts, action);
+                    part_pen[action_idx] = std::max(part_pen[action_idx], sev);
+                }
+            }
+            if (!has_wopt) {
+                wild_min = std::move(part_pen);
+                has_wopt = true;
+            } else {
+                for (std::size_t i = 0; i < actions.size(); ++i) {
+                    wild_min[i] = std::min(wild_min[i], part_pen[i]);
+                }
+            }
+        }
+        if (has_wopt) {
+            for (std::size_t i = 0; i < actions.size(); ++i) {
+                penalties[i] = std::max(penalties[i], wild_min[i]);
+            }
+        }
+    }
+
+    // 3) Min across minimum-step optimal partitions (capped at 4) for non-bomb groups.
+    bool has_opt = false;
+    std::vector<double> nonbomb_min(actions.size(), 0.0);
+    int opt_seen = 0;
+    for (const auto& partition : partitions) {
+        if (partition.size() != min_steps) continue;
+        if (opt_seen >= 4) break;
+        ++opt_seen;
+        std::vector<double> part_pen(actions.size(), 0.0);
+        for (const auto& group : partition) {
+            const auto group_kind = group[0].cast<std::string>();
+            if (group_kind == "Single" || is_bomb_kind(group_kind)) continue;
+            const auto cards = group[1].cast<std::vector<std::string>>();
+            const std::string group_rank = py::len(group) >= 3 ? group[2].cast<std::string>() : std::string();
+            std::array<unsigned char, 54> group_counts{};
+            for (const auto& card : cards) group_counts[index_for(card)] += 1;
+            for (std::size_t action_idx = 0; action_idx < action_records.size(); ++action_idx) {
+                const auto& action = action_records[action_idx];
+                if (action.kind == "PASS" || action.size == 0) continue;
+                const double sev = compute_group_severity(group_kind, group_rank, cards, group_counts, action);
+                part_pen[action_idx] = std::max(part_pen[action_idx], sev);
+            }
+        }
+        if (!has_opt) {
+            nonbomb_min = std::move(part_pen);
+            has_opt = true;
+        } else {
+            for (std::size_t i = 0; i < actions.size(); ++i) {
+                nonbomb_min[i] = std::min(nonbomb_min[i], part_pen[i]);
+            }
+        }
+    }
+    if (has_opt) {
+        for (std::size_t i = 0; i < actions.size(); ++i) {
+            penalties[i] = std::max(penalties[i], nonbomb_min[i]);
         }
     }
     return penalties;
@@ -880,7 +1112,10 @@ std::vector<py::tuple> generate_same_rank_group_signatures(
 
 static std::vector<py::tuple> generate_sequence_group_signatures_from_maps(
     const std::unordered_map<std::string, std::vector<std::string>>& by_rank,
-    const std::unordered_map<std::string, std::vector<std::string>>& by_suit_rank
+    const std::unordered_set<std::string>& natural_sf_suit_rank,
+    const std::string& cur_rank,
+    const std::string& wild_card,
+    int wild_avail
 ) {
     const std::vector<std::string> no_wildcards;
     std::vector<py::tuple> out;
@@ -902,15 +1137,35 @@ static std::vector<py::tuple> generate_sequence_group_signatures_from_maps(
             add_group_signature(out, seen, "Straight", tail_rank, option.first, option.second);
         }
         for (const auto* suit : suits) {
-            std::unordered_map<std::string, std::vector<std::string>> suited_by_rank;
-            for (const auto& rank : ranks) {
-                const auto found = by_suit_rank.find(std::string(suit) + "|" + rank);
-                if (found != by_suit_rank.end()) {
-                    suited_by_rank.emplace(rank, found->second);
+            int rem_wild = wild_avail;
+            int subst_used = 0;
+            std::vector<std::string> selected_sf;
+            selected_sf.reserve(5);
+            std::vector<std::string> wild_as_sf;
+            bool ok_sf = true;
+            for (const auto& r : ranks) {
+                if (!wild_card.empty() && suit[0] == 'H' && r == cur_rank) {
+                    if (rem_wild > 0) {
+                        --rem_wild;
+                        selected_sf.push_back(wild_card);
+                    } else {
+                        ok_sf = false;
+                        break;
+                    }
+                } else if (natural_sf_suit_rank.find(std::string(suit) + "|" + r) != natural_sf_suit_rank.end()) {
+                    selected_sf.push_back(std::string(suit) + r);
+                } else if (!wild_card.empty() && rem_wild > 0 && subst_used < 1) {
+                    --rem_wild;
+                    ++subst_used;
+                    selected_sf.push_back(wild_card);
+                    wild_as_sf.push_back(r);
+                } else {
+                    ok_sf = false;
+                    break;
                 }
             }
-            for (const auto& option : rank_sequence_options(no_wildcards, ranks, suited_by_rank)) {
-                add_group_signature(out, seen, "StraightFlush", tail_rank, option.first, option.second);
+            if (ok_sf) {
+                add_group_signature(out, seen, "StraightFlush", tail_rank, selected_sf, wild_as_sf);
             }
         }
     }
@@ -921,17 +1176,24 @@ std::vector<py::tuple> generate_sequence_group_signatures(
     const std::vector<std::string>& hand,
     const std::string& cur_rank
 ) {
-    (void)cur_rank;
     const auto sorted_hand = sorted_hand_from_cards(hand);
+    const std::string wild_card = cur_rank.empty() ? std::string() : ("H" + cur_rank);
+    int wild_avail = 0;
     std::unordered_map<std::string, std::vector<std::string>> by_rank;
-    std::unordered_map<std::string, std::vector<std::string>> by_suit_rank;
+    std::unordered_set<std::string> natural_sf_suit_rank;
     for (const auto& card : sorted_hand) {
         if (card == "BJ" || card == "RJ") continue;
         const auto rank = rank_for(card);
         by_rank[rank].push_back(card);
-        by_suit_rank[card.substr(0, 1) + "|" + rank].push_back(card);
+        if (!wild_card.empty() && card == wild_card) {
+            ++wild_avail;
+        } else {
+            natural_sf_suit_rank.insert(card.substr(0, 1) + "|" + rank);
+        }
     }
-    return generate_sequence_group_signatures_from_maps(by_rank, by_suit_rank);
+    return generate_sequence_group_signatures_from_maps(
+        by_rank, natural_sf_suit_rank, cur_rank, wild_card, wild_avail
+    );
 }
 
 static std::vector<py::tuple> generate_multi_sequence_group_signatures_from_rank_map(

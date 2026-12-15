@@ -20,16 +20,19 @@ def pressure(ctx: RetrievalContext, kind: str, tau: float = 1.5) -> float:
 
     High when an opponent's remaining card count is close to this kind's size,
     the opponent acts soon, and the game is in a race-like state.
+    ``ctx.public_counts`` follows the repository-wide relative seat convention
+    ``(me, next_opponent, partner, prev_opponent)``.
     """
 
     target_size = action_type_size(kind)
     if target_size <= 0:
         return 0.0
     best = 0.0
-    for seat, left in enumerate(ctx.public_counts):
-        if seat == ctx.my_seat or not _is_opponent(ctx, seat) or left <= 0:
+    for rel_seat, pos_factor in ((1, 1.0), (3, 0.7)):
+        left = ctx.public_counts[rel_seat]
+        if left <= 0:
             continue
         count_match = math.exp(-abs(left - target_size) / tau)
         threat = min(1.0, 10.0 / max(1.0, float(left)))
-        best = max(best, count_match * _position_factor(ctx, seat) * threat)
+        best = max(best, count_match * pos_factor * threat)
     return max(0.0, min(1.0, best))

@@ -1,0 +1,129 @@
+{
+  "timestamp_utc": "2026-12-14T10:39:30+00:00",
+  "preset": "smoke",
+  "method": "exact_first_divergence_branching_crn",
+  "seed_base": 620010000,
+  "seed_end": 620010049,
+  "n_deals": 50,
+  "block_deals": 500,
+  "envs": [
+    "solo_avg",
+    "solo_v46",
+    "dual_v46"
+  ],
+  "arms": [
+    "baseline",
+    "A_early",
+    "B_5plus",
+    "C_union",
+    "C_nocap"
+  ],
+  "n_effective_games": 2500,
+  "deal_manifest_sha256": "a15f4deb6c12e10ed46269de1e9cf753be6f3d0051fa697e846340f951b4cf25",
+  "device": "cuda",
+  "gpu_name": "NVIDIA GeForce RTX 3050 Ti Laptop GPU",
+  "torch_version": "2.9.1+cu126",
+  "amp_dtype": "fp16",
+  "chunk_size": 128,
+  "sha256": {
+    "v51": "c1c0f2fc9d7f8f831dfb69e7f2954b538974fdabfd370cab4166d63b70d5b760",
+    "v46": "fe4bb118975a4a34e76a4999b6c05d791d30fe3b88e0c9e2547625c5752d87ea",
+    "hco_avg": "c9bde493f731eb17448a340dde068b71cbab8b3a922b05441a53708d0ef674e4",
+    "eval_acceptance_py": "3876031b13f128f6188483f3d5c2eda63feccd45ce7a9acf8c4fcb2f112faa5d",
+    "run_bomb_policy_620m_py": "08f2529d6721f6c846751de4aa32727a04d3aa3e045290e35e4c0ee9ffca9b41"
+  },
+  "timings": {
+    "solo_avg/baseline": {
+      "n_effective_games": 200,
+      "n_branched_games": 0,
+      "elapsed_s": 8.13,
+      "overrides_total": 0
+    },
+    "solo_avg/A_early": {
+      "n_effective_games": 200,
+      "n_branched_games": 59,
+      "elapsed_s": 5.25,
+      "overrides_total": 95
+    },
+    "solo_avg/B_5plus": {
+      "n_effective_games": 200,
+      "n_branched_games": 6,
+      "elapsed_s": 2.33,
+      "overrides_total": 7
+    },
+    "solo_avg/C_union": {
+      "n_effective_games": 200,
+      "n_branched_games": 62,
+      "elapsed_s": 5.0,
+      "overrides_total": 100
+    },
+    "solo_avg/C_nocap": {
+      "n_effective_games": 200,
+      "n_branched_games": 73,
+      "elapsed_s": 5.44,
+      "overrides_total": 185
+    },
+    "solo_v46/baseline": {
+      "n_effective_games": 200,
+      "n_branched_games": 0,
+      "elapsed_s": 5.83,
+      "overrides_total": 0
+    },
+    "solo_v46/A_early": {
+      "n_effective_games": 200,
+      "n_branched_games": 53,
+      "elapsed_s": 3.22,
+      "overrides_total": 95
+    },
+    "solo_v46/B_5plus": {
+      "n_effective_games": 200,
+      "n_branched_games": 3,
+      "elapsed_s": 0.97,
+      "overrides_total": 4
+    },
+    "solo_v46/C_union": {
+      "n_effective_games": 200,
+      "n_branched_games": 55,
+      "elapsed_s": 3.3,
+      "overrides_total": 98
+    },
+    "solo_v46/C_nocap": {
+      "n_effective_games": 200,
+      "n_branched_games": 73,
+      "elapsed_s": 3.11,
+      "overrides_total": 183
+    },
+    "dual_v46/baseline": {
+      "n_effective_games": 100,
+      "n_branched_games": 0,
+      "elapsed_s": 4.27,
+      "overrides_total": 0
+    },
+    "dual_v46/A_early": {
+      "n_effective_games": 100,
+      "n_branched_games": 45,
+      "elapsed_s": 3.18,
+      "overrides_total": 88
+    },
+    "dual_v46/B_5plus": {
+      "n_effective_games": 100,
+      "n_branched_games": 3,
+      "elapsed_s": 1.31,
+      "overrides_total": 8
+    },
+    "dual_v46/C_union": {
+      "n_effective_games": 100,
+      "n_branched_games": 46,
+      "elapsed_s": 3.17,
+      "overrides_total": 94
+    },
+    "dual_v46/C_nocap": {
+      "n_effective_games": 100,
+      "n_branched_games": 55,
+      "elapsed_s": 3.69,
+      "overrides_total": 187
+    }
+  },
+  "play_elapsed_s": 58.2,
+  "total_elapsed_s": 61.08
+}

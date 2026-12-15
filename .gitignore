@@ -25,8 +25,10 @@ build/
 *.npz
 *.bin
 *.so
+*.pyd
 *.dylib
 *.whl
+*.zip
 *.log
 .env
 
@@ -35,10 +37,13 @@ runtime/
 data/
 /datasets/*.jsonl
 /datasets/*.jsonl.gz
+versions/v4/data_clean/*.jsonl
+versions/v4/data_clean/*.jsonl.gz
 checkpoints/
 models/
 runs/
 eval_runs/
+reports/**/out_*/*.csv
 .idea/
 .vscode/
 .DS_Store

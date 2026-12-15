@@ -1,0 +1,17 @@
+﻿time,event,reason,game_id,state_version,visible_cards,expected_cards,snapshot_file
+2026-12-14T03:10:10.214+00:00,autoplay_paused,window_lost,,0,,,
+2026-12-14T03:16:30.884+00:00,autoplay_disabled,,,,,,
+2026-12-14T03:21:39.541+00:00,autoplay_turn_wait,button:lead,game-0002,43,16,16,
+2026-12-14T03:28:32.694+00:00,autoplay_turn_wait,button:lead,game-0005,31,17,17,
+2026-12-14T03:31:32.921+00:00,autoplay_turn_wait,button:none,game-0006,22,0,18,
+2026-12-14T03:50:24.775+00:00,autoplay_turn_wait,button:lead,game-0012,49,13,13,
+2026-12-14T03:51:18.270+00:00,autoplay_turn_wait,button:none,game-0012,74,0,11,
+2026-12-14T03:56:29.448+00:00,autoplay_turn_wait,button:lead,game-0014,31,13,13,
+2026-12-14T03:58:59.091+00:00,autoplay_turn_wait,button:lead,game-0015,9,27,27,
+2026-12-14T04:01:02.670+00:00,autoplay_turn_wait,button:lead,game-0015,65,14,14,
+2026-12-14T04:08:43.177+00:00,autoplay_turn_wait,button:lead,game-0018,44,18,18,
+2026-12-14T04:08:49.372+00:00,autoplay_turn_wait,button:lead,game-0018,48,18,18,
+2026-12-14T04:10:53.132+00:00,autoplay_turn_wait,button:lead,game-0019,10,27,27,
+2026-12-14T04:19:39.117+00:00,autoplay_turn_wait,button:none,game-0021,84,0,1,
+2026-12-14T04:20:20.164+00:00,autoplay_incident_snapshot,rematch_timeout,game-0021,-2,,,20261214-122020-pause_rematch_timeout-game-0021-v-2-001.jpg
+2026-12-14T04:20:20.165+00:00,autoplay_paused,rematch_timeout,game-0021,0,,,

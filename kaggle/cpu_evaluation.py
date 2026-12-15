@@ -126,6 +126,47 @@ def command(args,*,env,cwd,log_name):
     return result
 
 
+def _discover_cloud_candidate(input_root):
+    """Discover a Stage 2B best/latest snapshot or Stage 2A aligned checkpoint under /kaggle/input."""
+    # 1. Prefer best.json / latest.json snapshot pointer from Stage 2B PPO training
+    for pointer_name in ("best.json", "latest.json"):
+        for ptr in sorted(input_root.rglob(pointer_name)):
+            if not ptr.is_file():
+                continue
+            try:
+                data = json.loads(ptr.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if data.get("schema") != "danks_phase2_snapshot_pointer_v1":
+                continue
+            snap_name = data.get("snapshot_dir") or f"u{int(data.get('update', 0)):06d}"
+            cand = ptr.parent / "snapshots" / Path(snap_name).name / "model.pt"
+            if cand.is_file():
+                return cand, f"{pointer_name[:-5]}_{Path(snap_name).name}"
+    # 2. Next prefer Stage 2A best_aligned.pt
+    aligned = sorted((p for p in input_root.rglob("best_aligned.pt") if p.is_file()), key=lambda p: (len(p.parts), str(p)))
+    if aligned:
+        return aligned[0], "stage2a_best_aligned"
+    # 3. Fallback: latest snapshots/u*/model.pt
+    snaps = sorted((p for p in input_root.rglob("model.pt") if p.is_file() and p.parent.parent.name == "snapshots"),
+                   key=lambda p: p.parent.name, reverse=True)
+    if snaps:
+        return snaps[0], f"snapshot_{snaps[0].parent.name}"
+    raise FileNotFoundError(f"No cloud candidate checkpoint found under {input_root}")
+
+
+def _discover_kscb_shards(input_root):
+    for mpath in sorted(input_root.rglob("shards_manifest.json")):
+        if not mpath.is_file():
+            continue
+        try:
+            if json.loads(mpath.read_text(encoding="utf-8")).get("schema") == "danks_kscb_shards_v1":
+                return mpath.parent
+        except Exception:
+            continue
+    return None
+
+
 def main():
     global WORK, RESULTS_ARCHIVE_NAME
     started=time.monotonic()
@@ -135,6 +176,16 @@ def main():
     input_root=Path(os.environ.get("DANKS_CPU_INPUT","/kaggle/input"))
     root,input_mode=load_payload(input_root,WORK/"payload")
     config=json.loads((root/"config.json").read_text(encoding="utf-8"))
+    p2_entry=config.get("weights",{}).get("danks_p2")
+    if isinstance(p2_entry,dict) and p2_entry.get("path")=="__CLOUD_DISCOVER__":
+        cand_src,cand_label=_discover_cloud_candidate(input_root)
+        cand_dst=root/"weights/danks_p2_candidate.pt"
+        cand_dst.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copy2(cand_src,cand_dst)
+        cand_sha=digest(cand_dst)
+        config["weights"]["danks_p2"]=dict(path="weights/danks_p2_candidate.pt",sha256=cand_sha,label=cand_label)
+        write(root/"config.json",config)
+        note("cloud_candidate_discovered",source=str(cand_src),label=cand_label,sha256=cand_sha)
     if config.get("schema")=="danks_cpu_phase1_v1":
         RESULTS_ARCHIVE_NAME="danks-phase1-cpu-evaluation-results.zip"
     elif config.get("schema")=="danks_cpu_phase2_eval_v1":
@@ -161,6 +212,38 @@ def main():
         command([sys.executable,"-m","pip","install","--disable-pip-version-check",*packages],env=env,cwd=root,log_name="dependencies.log")
     command([sys.executable,"-m","cpu_eval.preflight","--root",str(root),"--output",str(WORK/"preflight"),
              "--build-native","--require-native"],env=env,cwd=root,log_name="preflight.log")
+    # Mandatory retrieval regression checks + optional KSCB val behavior audit
+    shard_dir=_discover_kscb_shards(input_root)
+    audit_code=f"""
+import json, torch
+from pathlib import Path
+from DanKS.training.behavior_audit import run_retrieval_regression_checks, format_behavior_scorecard
+checks = run_retrieval_regression_checks()
+out = {{"retrieval_checks": checks}}
+shard_dir = {str(shard_dir) if shard_dir else None!r}
+cfg = json.loads(Path({str(root / "config.json")!r}).read_text(encoding="utf-8"))
+if shard_dir and "danks_p2" in cfg.get("weights", {{}}):
+    from DanKS.training.kscb_shards import KSCBShardDataset
+    from DanKS.training.kscb_gpu_align import evaluate_shards
+    from DanKS.training.model import build_selector_from_checkpoint
+    val_ds = KSCBShardDataset.from_dir(shard_dir, split="val")
+    dev = torch.device("cpu")
+    for tag in ("danks", "danks_p2"):
+        p = Path({str(root)!r}) / cfg["weights"][tag]["path"]
+        m = build_selector_from_checkpoint(torch.load(p, map_location="cpu", weights_only=True), device=dev).eval()
+        rep = evaluate_shards(m, val_ds, device=dev, batch_size=512)
+        out[tag] = rep
+        print(format_behavior_scorecard(rep["behavior"], label=f"eval_{{tag}}"), flush=True)
+print("__AUDIT_JSON__" + json.dumps(out))
+"""
+    audit_raw=subprocess.check_output([sys.executable,"-c",audit_code],env=env,cwd=root,text=True)
+    for line in audit_raw.splitlines():
+        if line.startswith("__AUDIT_JSON__"):
+            audit_data=json.loads(line[len("__AUDIT_JSON__"):])
+            write(WORK/"behavior_audit.json",audit_data)
+            note("behavior_audit_passed",retrieval_checks_passed=True,has_kscb_val="danks_p2" in audit_data)
+        else:
+            print(line,flush=True)
     # Identical first three pairs, including both legs and independent replay.
     measurements=[]
     for workers in (1,2,4):

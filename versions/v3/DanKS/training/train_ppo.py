@@ -40,7 +40,8 @@ from DanKS.training.model import (  # noqa: E402
 )
 from DanKS.training.ppo import PPOConfig, Top10PPOAgent, tensor_batch  # noqa: E402
 from DanKS.training.schema import (  # noqa: E402
-    ACTION_KINDS, CARD_DIM, CANDIDATE_DIM, CANDIDATE_TACTICAL_SCALAR_OFFSET,
+    ACTION_KINDS, CARD_DIM, CANDIDATE_BASE_SCALAR_FIELDS, CANDIDATE_DIM,
+    CANDIDATE_SCALAR_OFFSET, CANDIDATE_TACTICAL_SCALAR_OFFSET,
     FEATURE_VERSION, HISTORY_EVENT_DIM, HISTORY_LENGTH,
     HISTORY_EVENT_SEMANTICS, HISTORY_PROTOCOL, STATE_DIM, TOPK, FULL_LEGAL,
     STATE_LAST_PLAYER_OFFSET, STATE_TRICK_KIND_OFFSET, TRICK_KINDS,
@@ -139,17 +140,20 @@ TACTICAL_PARTNER_FINISHING = 1
 TACTICAL_OPPONENT_FINISHING = 2
 TACTICAL_SPECIAL_YIELD = 3
 TACTICAL_BOMB_INTERRUPT = 4
+TACTICAL_MUST_BLOCK = 5
 TACTICAL_CATEGORY_NAMES = (
     "ordinary",
     "partner_finishing",
     "opponent_finishing",
     "special_yield",
     "bomb_interrupt",
+    "must_block_danger",
 )
 TACTICAL_TARGET_SHARES = np.asarray(
-    (0.60, 0.10, 0.05, 0.10, 0.15), dtype=np.float64,
+    (0.55, 0.10, 0.05, 0.08, 0.12, 0.10), dtype=np.float64,
 )
 TACTICAL_MAX_REPEAT = 8
+_MUST_BLOCK_CAND_IDX = CANDIDATE_SCALAR_OFFSET + CANDIDATE_BASE_SCALAR_FIELDS.index("must_block")
 
 
 def tactical_row_categories(
@@ -199,8 +203,12 @@ def tactical_row_categories(
     only_bomb = candidates[:, :, CANDIDATE_TACTICAL_SCALAR_OFFSET] > 0
     bomb_interrupt = holder_opponent & (is_bomb & only_bomb & valid).any(axis=1)
 
+    row_must_block = np.where(valid, candidates[:, :, _MUST_BLOCK_CAND_IDX], 0.0).max(axis=1)
+    must_block_danger = holder_opponent & (row_must_block >= 0.8) & (is_pass & valid).any(axis=1)
+
     categories = np.full(rows, TACTICAL_ORDINARY, dtype=np.int64)
     categories[bomb_interrupt] = TACTICAL_BOMB_INTERRUPT
+    categories[must_block_danger] = TACTICAL_MUST_BLOCK
     categories[special_yield] = TACTICAL_SPECIAL_YIELD
     categories[opponent_finishing] = TACTICAL_OPPONENT_FINISHING
     categories[partner_finishing] = TACTICAL_PARTNER_FINISHING
@@ -230,6 +238,8 @@ def stratified_epoch_indices(
     ]
     available = np.asarray([pool.size > 0 for pool in pools], dtype=bool)
     shares = np.asarray(target_shares, dtype=np.float64)
+    if shares.shape == (category_count - 1,):
+        shares = np.concatenate([shares, np.zeros(1, dtype=np.float64)])
     if (
         shares.shape != (category_count,)
         or not np.isfinite(shares).all()

@@ -17,6 +17,7 @@ from DanKS.training.featurizer import IncrementalHistoryFeaturizer
 
 
 ALL_LEVELS: tuple[str, ...] = tuple("23456789TJQKA")
+BEAN_REWARD_MAP: dict[int, float] = {1: 1.0, 2: 1.5, 3: 2.0}
 _ENGINE_CARD_ALIAS = {"SB": "BJ", "HR": "RJ"}
 _SEQ_POS = {r: i for i, r in enumerate("A23456789TJQKA")}
 
@@ -242,6 +243,79 @@ def _trick_fields(game: Environment) -> tuple[str, str | None, int, int | None]:
     return kind, rank, len(cards), gpos
 
 
+def _count_unplayed_natural_bombs(cards: list[str], cur_rank: str) -> int:
+    """Count natural FourKings, 4+ rank bombs, and disjoint 5-card StraightFlushes."""
+    if len(cards) < 4:
+        return 0
+    wild_label = f"H{cur_rank}"
+    bj = sum(1 for c in cards if c == "BJ")
+    rj = sum(1 for c in cards if c == "RJ")
+    count = 1 if (bj >= 2 and rj >= 2) else 0
+    rank_counts: dict[str, int] = {}
+    by_suit: dict[str, set[int]] = {}
+    rank_order = "A23456789TJQKA"
+    for c in cards:
+        if c in ("BJ", "RJ") or c == wild_label or len(c) != 2:
+            continue
+        r = c[1]
+        rank_counts[r] = rank_counts.get(r, 0) + 1
+    bomb_ranks = {r for r, n in rank_counts.items() if n >= 4}
+    count += len(bomb_ranks)
+    # Count disjoint natural StraightFlushes (cards not already in a 4+ rank bomb).
+    for c in cards:
+        if c in ("BJ", "RJ") or c == wild_label or len(c) != 2:
+            continue
+        suit, r = c[0], c[1]
+        if r in bomb_ranks:
+            continue
+        for idx, ch in enumerate(rank_order):
+            if ch == r:
+                by_suit.setdefault(suit, set()).add(idx)
+    for suit_indices in by_suit.values():
+        used: set[int] = set()
+        for start in range(10):  # A2345 .. TJQKA
+            window = set(range(start, start + 5))
+            if window.issubset(suit_indices) and not (window & used):
+                count += 1
+                used.update(window)
+    return min(3, count)
+
+
+def _count_unplayed_wild_bombs(cards: list[str], cur_rank: str) -> int:
+    """Count additional wild-completable 4+ bombs or 1-wild StraightFlushes not already natural."""
+    if len(cards) < 4:
+        return 0
+    wild_label = f"H{cur_rank}"
+    wc = sum(1 for c in cards if c == wild_label)
+    if wc <= 0:
+        return 0
+    rank_counts: dict[str, int] = {}
+    by_suit: dict[str, set[int]] = {}
+    rank_order = "A23456789TJQKA"
+    for c in cards:
+        if c in ("BJ", "RJ") or c == wild_label or len(c) != 2:
+            continue
+        suit, r = c[0], c[1]
+        rank_counts[r] = rank_counts.get(r, 0) + 1
+        for idx, ch in enumerate(rank_order):
+            if ch == r:
+                by_suit.setdefault(suit, set()).add(idx)
+    # Check 1-wild StraightFlush on non-bomb cards first
+    nat_bomb_ranks = {r for r, n in rank_counts.items() if n >= 4}
+    for suit, suit_indices in by_suit.items():
+        avail = {idx for idx in suit_indices if rank_order[idx] not in nat_bomb_ranks}
+        for start in range(10):
+            window = set(range(start, start + 5))
+            missing = len(window - avail)
+            if missing == 1 and wc >= 1:
+                return 1
+    # Otherwise check if wild + 3-of-a-kind forms a 4-card wild bomb
+    for r, n in rank_counts.items():
+        if n < 4 and n + wc >= 4:
+            return 1
+    return 0
+
+
 class GuandanTrainingEnv:
     """Training table supporting all 13 levels, multi-round tribute/back, and strict public boundary.
 
@@ -257,22 +331,42 @@ class GuandanTrainingEnv:
         rounds_per_segment: int = 3,
         max_steps_per_round: int = 400,
         reward_scale: float = 1.0,
+        reward_mode: str = "grade",
+        first_place_bonus: float = 0.0,
+        last_place_penalty: float = 0.0,
+        double_down_scale: float = 1.0,
+        double_up_scale: float = 1.0,
+        unplayed_bomb_penalty: float = 0.0,
         seed: int = 2026,
         tribute_policy: RuleTributePolicy | None = None,
     ) -> None:
         if mode not in {"single_random_level", "multi_round_tribute", "full_upgrade_match"}:
             raise ValueError(f"unsupported env mode: {mode!r}")
+        if reward_mode not in {"grade", "bean_ev"}:
+            raise ValueError(f"unsupported reward_mode: {reward_mode!r}; expected 'grade' or 'bean_ev'")
         if not levels or any(lvl not in ALL_LEVELS for lvl in levels):
             raise ValueError("levels must be a nonempty subset of 2..A")
         if rounds_per_segment < 1:
             raise ValueError("rounds_per_segment must be >= 1")
         if max_steps_per_round < 10:
             raise ValueError("max_steps_per_round must be >= 10")
+        if first_place_bonus < 0.0 or last_place_penalty < 0.0:
+            raise ValueError("first_place_bonus and last_place_penalty must be >= 0")
+        if double_down_scale <= 0.0 or double_up_scale <= 0.0:
+            raise ValueError("double_down_scale and double_up_scale must be > 0")
+        if unplayed_bomb_penalty < 0.0:
+            raise ValueError("unplayed_bomb_penalty must be >= 0")
         self.mode = mode
         self.levels = tuple(levels)
         self.rounds_per_segment = int(rounds_per_segment)
         self.max_steps_per_round = int(max_steps_per_round)
         self.reward_scale = float(reward_scale)
+        self.reward_mode = str(reward_mode)
+        self.first_place_bonus = float(first_place_bonus)
+        self.last_place_penalty = float(last_place_penalty)
+        self.double_down_scale = float(double_down_scale)
+        self.double_up_scale = float(double_up_scale)
+        self.unplayed_bomb_penalty = float(unplayed_bomb_penalty)
         self.rng = random.Random(seed)
         self.tribute_policy = tribute_policy or RuleTributePolicy()
 
@@ -479,19 +573,41 @@ class GuandanTrainingEnv:
             return self.observe(), None
 
         # Round ended normally.
-        first_pos = int(self.game.settlement.order[0])
+        order = [int(s) for s in self.game.settlement.order]
+        first_pos = order[0]
         winner_team = first_pos % 2
         if self.game.rank_inc is not None:
             inc = int(self.game.rank_inc)
         else:
             # Ace victory cleared via one_times_over (rank_inc not set on table).
-            order = self.game.settlement.order
             partner_place = next(p for p, s in enumerate(order, 1) if p > 1 and s % 2 == winner_team)
             inc = {2: 3, 3: 2, 4: 1}[partner_place]
         winners = {winner_team, winner_team + 2}
-        rewards = tuple(
-            float(inc if s in winners else -inc) * self.reward_scale for s in range(4)
-        )
+        last_pos: int | None = None
+        if inc != 3 and len(order) >= 3:
+            remaining_seats = [s for s in range(4) if s not in order[:3]]
+            if len(remaining_seats) == 1:
+                last_pos = remaining_seats[0]
+        base_mag = BEAN_REWARD_MAP.get(int(inc), float(inc)) if self.reward_mode == "bean_ev" else float(inc)
+        seat_rewards: list[float] = []
+        for s in range(4):
+            if s in winners:
+                base = base_mag * (self.double_up_scale if inc == 3 else 1.0)
+            else:
+                base = -base_mag * (self.double_down_scale if inc == 3 else 1.0)
+                if self.unplayed_bomb_penalty > 0.0:
+                    left_cards = engine_hand_v3(self.game, s)
+                    rotted = float(_count_unplayed_natural_bombs(left_cards, level_before))
+                    if self.reward_mode == "bean_ev":
+                        rotted += 0.5 * float(_count_unplayed_wild_bombs(left_cards, level_before))
+                    if rotted > 0.0:
+                        base -= self.unplayed_bomb_penalty * rotted
+            if s == first_pos:
+                base += self.first_place_bonus
+            if last_pos is not None and s == last_pos:
+                base -= self.last_place_penalty
+            seat_rewards.append(base * self.reward_scale)
+        rewards = tuple(seat_rewards)
         match_over = self.game.results is not None
 
         if self.mode == "single_random_level":

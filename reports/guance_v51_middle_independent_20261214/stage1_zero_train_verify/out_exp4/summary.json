@@ -1,0 +1,1680 @@
+{
+  "timestamp_utc": "2026-12-14T14:20:18+00:00",
+  "seed_base": 610000000,
+  "n_deals": 1000,
+  "elapsed_s": 339.25,
+  "weights_sha256": {
+    "v51": "c1c0f2fc9d7f8f831dfb69e7f2954b538974fdabfd370cab4166d63b70d5b760",
+    "a100": "28d5e670e076a22c4f215fdfe2e3e915534db173ef2dd4931d8e8584e9ee9d5b",
+    "hco_avg": "c9bde493f731eb17448a340dde068b71cbab8b3a922b05441a53708d0ef674e4",
+    "v46": "fe4bb118975a4a34e76a4999b6c05d791d30fe3b88e0c9e2547625c5752d87ea"
+  },
+  "v51_solo_avg": {
+    "n_deals": 1000,
+    "n_games": 4000,
+    "opp1_games_baseline": 2065,
+    "baseline": {
+      "n_deals": 1000,
+      "n_games": 4000,
+      "ev": {
+        "n_deals": 1000,
+        "mean": -0.00125,
+        "se": 0.03712,
+        "ci95": [
+          -0.074,
+          0.0715
+        ]
+      },
+      "wr_pct": {
+        "n_deals": 1000,
+        "mean": 48.375,
+        "se": 0.66965,
+        "ci95": [
+          47.06248,
+          49.68752
+        ]
+      },
+      "dw_pct": 23.88,
+      "dl_pct": 23.08,
+      "econ": {
+        "entry_sym_2x": {
+          "n_deals": 1000,
+          "mean": -0.09,
+          "se": 0.04895,
+          "ci95": [
+            -0.18593,
+            0.00593
+          ]
+        },
+        "middle_sym_2x": {
+          "n_deals": 1000,
+          "mean": -0.14,
+          "se": 0.04895,
+          "ci95": [
+            -0.23593,
+            -0.04407
+          ]
+        },
+        "middle_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": -0.56538,
+          "se": 0.07842,
+          "ci95": [
+            -0.71908,
+            -0.41167
+          ]
+        },
+        "middle_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": -0.55313,
+          "se": 0.07666,
+          "ci95": [
+            -0.70338,
+            -0.40287
+          ]
+        },
+        "middle_2x4x_s1": {
+          "n_deals": 1000,
+          "mean": -0.75675,
+          "se": 0.07222,
+          "ci95": [
+            -0.89831,
+            -0.61519
+          ]
+        }
+      },
+      "decomp_middle_2x4x": {
+        "E_G": -0.00125,
+        "E_M": 1.6145,
+        "E_SM": 1.79662,
+        "opp_dbl_E_Mminus1_G": -0.6055,
+        "cov_M_G": -0.60473,
+        "self_dbl_E_Sminus1_MG": 0.19137,
+        "fee": -0.15
+      },
+      "tail_net_le_neg8B_pct": 12.12
+    },
+    "baseline_3p_diagnostics": {
+      "3p_hero_turns": 6272,
+      "opp_ctrl_turns": 3356,
+      "opp_ctrl_has_bomb": 2445,
+      "opp_ctrl_has_nb": 1928,
+      "opp_ctrl_pass": 1278,
+      "opp_ctrl_has_bomb_pass": 1156,
+      "p_ctrl_turns": 1448,
+      "p_ctrl_override": 445,
+      "opp_ctrl_has_nb_pass": 406,
+      "opp_le8_has_bomb": 790,
+      "p_low_ctrl_turns": 351,
+      "opp_le8_has_bomb_pass": 210,
+      "p_low_ctrl_override": 70
+    },
+    "arms": {
+      "arm1_bomb_opp_le8": {
+        "trig_games": 163,
+        "trig_pct_all_games": 4.08,
+        "trig_pct_opp1_games": 7.89,
+        "mean_overrides_per_game": 0.0413,
+        "zero_override_mismatches": 0,
+        "dl_saved_cnt": 25,
+        "dl_newly_caused_cnt": 23,
+        "delta_ev": {
+          "n_deals": 1000,
+          "mean": 0.001,
+          "se": 0.00468,
+          "ci95": [
+            -0.00817,
+            0.01017
+          ]
+        },
+        "delta_ev_trig_only": {
+          "n_obs": 163,
+          "n_deals": 153,
+          "mean": 0.02454,
+          "se": 0.11511,
+          "ci95": [
+            -0.20107,
+            0.25015
+          ]
+        },
+        "delta_dl_pct": {
+          "n_deals": 1000,
+          "mean": -0.05,
+          "se": 0.17328,
+          "ci95": [
+            -0.38964,
+            0.28964
+          ]
+        },
+        "delta_mid_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": -0.002,
+          "se": 0.00979,
+          "ci95": [
+            -0.02119,
+            0.01719
+          ]
+        },
+        "delta_mid_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": -0.00262,
+          "se": 0.01001,
+          "ci95": [
+            -0.02224,
+            0.01699
+          ]
+        },
+        "arm_summary": {
+          "n_deals": 1000,
+          "n_games": 4000,
+          "ev": {
+            "n_deals": 1000,
+            "mean": -0.00025,
+            "se": 0.03713,
+            "ci95": [
+              -0.07302,
+              0.07252
+            ]
+          },
+          "wr_pct": {
+            "n_deals": 1000,
+            "mean": 48.375,
+            "se": 0.66965,
+            "ci95": [
+              47.06248,
+              49.68752
+            ]
+          },
+          "dw_pct": 23.88,
+          "dl_pct": 23.03,
+          "econ": {
+            "entry_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.09187,
+              "se": 0.0488,
+              "ci95": [
+                -0.18752,
+                0.00377
+              ]
+            },
+            "middle_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.14188,
+              "se": 0.0488,
+              "ci95": [
+                -0.23752,
+                -0.04623
+              ]
+            },
+            "middle_2x4x_uncapped": {
+              "n_deals": 1000,
+              "mean": -0.568,
+              "se": 0.07809,
+              "ci95": [
+                -0.72106,
+                -0.41494
+              ]
+            },
+            "middle_2x4x_cap17_5": {
+              "n_deals": 1000,
+              "mean": -0.55513,
+              "se": 0.07635,
+              "ci95": [
+                -0.70477,
+                -0.40548
+              ]
+            },
+            "middle_2x4x_s1": {
+              "n_deals": 1000,
+              "mean": -0.75538,
+              "se": 0.07206,
+              "ci95": [
+                -0.89661,
+                -0.61414
+              ]
+            }
+          },
+          "decomp_middle_2x4x": {
+            "E_G": -0.00025,
+            "E_M": 1.6145,
+            "E_SM": 1.79662,
+            "opp_dbl_E_Mminus1_G": -0.60513,
+            "cov_M_G": -0.60497,
+            "self_dbl_E_Sminus1_MG": 0.18738,
+            "fee": -0.15
+          },
+          "tail_net_le_neg8B_pct": 12.17
+        }
+      },
+      "arm2_bomb_gap2": {
+        "trig_games": 360,
+        "trig_pct_all_games": 9.0,
+        "trig_pct_opp1_games": 17.43,
+        "mean_overrides_per_game": 0.096,
+        "zero_override_mismatches": 0,
+        "dl_saved_cnt": 42,
+        "dl_newly_caused_cnt": 43,
+        "delta_ev": {
+          "n_deals": 1000,
+          "mean": -0.003,
+          "se": 0.00574,
+          "ci95": [
+            -0.01424,
+            0.00824
+          ]
+        },
+        "delta_ev_trig_only": {
+          "n_obs": 360,
+          "n_deals": 313,
+          "mean": -0.03333,
+          "se": 0.06379,
+          "ci95": [
+            -0.15837,
+            0.0917
+          ]
+        },
+        "delta_dl_pct": {
+          "n_deals": 1000,
+          "mean": 0.025,
+          "se": 0.22231,
+          "ci95": [
+            -0.41074,
+            0.46074
+          ]
+        },
+        "delta_mid_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": -0.006,
+          "se": 0.01229,
+          "ci95": [
+            -0.0301,
+            0.0181
+          ]
+        },
+        "delta_mid_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": -0.005,
+          "se": 0.01275,
+          "ci95": [
+            -0.02999,
+            0.01999
+          ]
+        },
+        "arm_summary": {
+          "n_deals": 1000,
+          "n_games": 4000,
+          "ev": {
+            "n_deals": 1000,
+            "mean": -0.00425,
+            "se": 0.0372,
+            "ci95": [
+              -0.07716,
+              0.06866
+            ]
+          },
+          "wr_pct": {
+            "n_deals": 1000,
+            "mean": 48.375,
+            "se": 0.66965,
+            "ci95": [
+              47.06248,
+              49.68752
+            ]
+          },
+          "dw_pct": 23.88,
+          "dl_pct": 23.1,
+          "econ": {
+            "entry_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.09412,
+              "se": 0.04889,
+              "ci95": [
+                -0.18995,
+                0.0017
+              ]
+            },
+            "middle_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.14413,
+              "se": 0.04889,
+              "ci95": [
+                -0.23995,
+                -0.0483
+              ]
+            },
+            "middle_2x4x_uncapped": {
+              "n_deals": 1000,
+              "mean": -0.57038,
+              "se": 0.07829,
+              "ci95": [
+                -0.72381,
+                -0.41694
+              ]
+            },
+            "middle_2x4x_cap17_5": {
+              "n_deals": 1000,
+              "mean": -0.55913,
+              "se": 0.07666,
+              "ci95": [
+                -0.70938,
+                -0.40887
+              ]
+            },
+            "middle_2x4x_s1": {
+              "n_deals": 1000,
+              "mean": -0.76,
+              "se": 0.07218,
+              "ci95": [
+                -0.90148,
+                -0.61852
+              ]
+            }
+          },
+          "decomp_middle_2x4x": {
+            "E_G": -0.00425,
+            "E_M": 1.6145,
+            "E_SM": 1.79662,
+            "opp_dbl_E_Mminus1_G": -0.60575,
+            "cov_M_G": -0.60314,
+            "self_dbl_E_Sminus1_MG": 0.18962,
+            "fee": -0.15
+          },
+          "tail_net_le_neg8B_pct": 12.07
+        }
+      },
+      "arm3_protect_p": {
+        "trig_games": 68,
+        "trig_pct_all_games": 1.7,
+        "trig_pct_opp1_games": 3.29,
+        "mean_overrides_per_game": 0.0177,
+        "zero_override_mismatches": 0,
+        "dl_saved_cnt": 0,
+        "dl_newly_caused_cnt": 9,
+        "delta_ev": {
+          "n_deals": 1000,
+          "mean": -0.00625,
+          "se": 0.00204,
+          "ci95": [
+            -0.01024,
+            -0.00226
+          ]
+        },
+        "delta_ev_trig_only": {
+          "n_obs": 68,
+          "n_deals": 65,
+          "mean": -0.36765,
+          "se": 0.11204,
+          "ci95": [
+            -0.58724,
+            -0.14805
+          ]
+        },
+        "delta_dl_pct": {
+          "n_deals": 1000,
+          "mean": 0.225,
+          "se": 0.0747,
+          "ci95": [
+            0.07859,
+            0.37141
+          ]
+        },
+        "delta_mid_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": -0.01125,
+          "se": 0.00383,
+          "ci95": [
+            -0.01875,
+            -0.00375
+          ]
+        },
+        "delta_mid_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": -0.01125,
+          "se": 0.00383,
+          "ci95": [
+            -0.01875,
+            -0.00375
+          ]
+        },
+        "arm_summary": {
+          "n_deals": 1000,
+          "n_games": 4000,
+          "ev": {
+            "n_deals": 1000,
+            "mean": -0.0075,
+            "se": 0.03713,
+            "ci95": [
+              -0.08028,
+              0.06528
+            ]
+          },
+          "wr_pct": {
+            "n_deals": 1000,
+            "mean": 48.375,
+            "se": 0.66965,
+            "ci95": [
+              47.06248,
+              49.68752
+            ]
+          },
+          "dw_pct": 23.88,
+          "dl_pct": 23.3,
+          "econ": {
+            "entry_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.09775,
+              "se": 0.04894,
+              "ci95": [
+                -0.19367,
+                -0.00183
+              ]
+            },
+            "middle_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.14775,
+              "se": 0.04894,
+              "ci95": [
+                -0.24367,
+                -0.05183
+              ]
+            },
+            "middle_2x4x_uncapped": {
+              "n_deals": 1000,
+              "mean": -0.57663,
+              "se": 0.07843,
+              "ci95": [
+                -0.73035,
+                -0.4229
+              ]
+            },
+            "middle_2x4x_cap17_5": {
+              "n_deals": 1000,
+              "mean": -0.56438,
+              "se": 0.07667,
+              "ci95": [
+                -0.71465,
+                -0.4141
+              ]
+            },
+            "middle_2x4x_s1": {
+              "n_deals": 1000,
+              "mean": -0.768,
+              "se": 0.07229,
+              "ci95": [
+                -0.90969,
+                -0.62631
+              ]
+            }
+          },
+          "decomp_middle_2x4x": {
+            "E_G": -0.0075,
+            "E_M": 1.6145,
+            "E_SM": 1.79662,
+            "opp_dbl_E_Mminus1_G": -0.6105,
+            "cov_M_G": -0.60589,
+            "self_dbl_E_Sminus1_MG": 0.19137,
+            "fee": -0.15
+          },
+          "tail_net_le_neg8B_pct": 12.22
+        }
+      },
+      "arm4_active_nb": {
+        "trig_games": 132,
+        "trig_pct_all_games": 3.3,
+        "trig_pct_opp1_games": 6.39,
+        "mean_overrides_per_game": 0.0365,
+        "zero_override_mismatches": 0,
+        "dl_saved_cnt": 16,
+        "dl_newly_caused_cnt": 16,
+        "delta_ev": {
+          "n_deals": 1000,
+          "mean": 0.001,
+          "se": 0.00364,
+          "ci95": [
+            -0.00614,
+            0.00814
+          ]
+        },
+        "delta_ev_trig_only": {
+          "n_obs": 132,
+          "n_deals": 127,
+          "mean": 0.0303,
+          "se": 0.11063,
+          "ci95": [
+            -0.18654,
+            0.24714
+          ]
+        },
+        "delta_dl_pct": {
+          "n_deals": 1000,
+          "mean": 0.0,
+          "se": 0.14149,
+          "ci95": [
+            -0.27732,
+            0.27732
+          ]
+        },
+        "delta_mid_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": 0.00263,
+          "se": 0.00775,
+          "ci95": [
+            -0.01257,
+            0.01782
+          ]
+        },
+        "delta_mid_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": 0.00325,
+          "se": 0.00793,
+          "ci95": [
+            -0.01229,
+            0.01879
+          ]
+        },
+        "arm_summary": {
+          "n_deals": 1000,
+          "n_games": 4000,
+          "ev": {
+            "n_deals": 1000,
+            "mean": -0.00025,
+            "se": 0.03705,
+            "ci95": [
+              -0.07287,
+              0.07237
+            ]
+          },
+          "wr_pct": {
+            "n_deals": 1000,
+            "mean": 48.375,
+            "se": 0.66965,
+            "ci95": [
+              47.06248,
+              49.68752
+            ]
+          },
+          "dw_pct": 23.88,
+          "dl_pct": 23.08,
+          "econ": {
+            "entry_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.089,
+              "se": 0.04882,
+              "ci95": [
+                -0.18469,
+                0.00669
+              ]
+            },
+            "middle_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.139,
+              "se": 0.04882,
+              "ci95": [
+                -0.23469,
+                -0.04331
+              ]
+            },
+            "middle_2x4x_uncapped": {
+              "n_deals": 1000,
+              "mean": -0.56213,
+              "se": 0.07835,
+              "ci95": [
+                -0.71569,
+                -0.40856
+              ]
+            },
+            "middle_2x4x_cap17_5": {
+              "n_deals": 1000,
+              "mean": -0.5505,
+              "se": 0.07658,
+              "ci95": [
+                -0.7006,
+                -0.4004
+              ]
+            },
+            "middle_2x4x_s1": {
+              "n_deals": 1000,
+              "mean": -0.75325,
+              "se": 0.07223,
+              "ci95": [
+                -0.89482,
+                -0.61168
+              ]
+            }
+          },
+          "decomp_middle_2x4x": {
+            "E_G": -0.00025,
+            "E_M": 1.6145,
+            "E_SM": 1.79662,
+            "opp_dbl_E_Mminus1_G": -0.603,
+            "cov_M_G": -0.60285,
+            "self_dbl_E_Sminus1_MG": 0.19112,
+            "fee": -0.15
+          },
+          "tail_net_le_neg8B_pct": 12.15
+        }
+      },
+      "arm5_combined": {
+        "trig_games": 315,
+        "trig_pct_all_games": 7.88,
+        "trig_pct_opp1_games": 15.25,
+        "mean_overrides_per_game": 0.088,
+        "zero_override_mismatches": 0,
+        "dl_saved_cnt": 36,
+        "dl_newly_caused_cnt": 39,
+        "delta_ev": {
+          "n_deals": 1000,
+          "mean": -0.00125,
+          "se": 0.00572,
+          "ci95": [
+            -0.01246,
+            0.00996
+          ]
+        },
+        "delta_ev_trig_only": {
+          "n_obs": 315,
+          "n_deals": 279,
+          "mean": -0.01587,
+          "se": 0.07271,
+          "ci95": [
+            -0.15838,
+            0.12663
+          ]
+        },
+        "delta_dl_pct": {
+          "n_deals": 1000,
+          "mean": 0.075,
+          "se": 0.2166,
+          "ci95": [
+            -0.34954,
+            0.49954
+          ]
+        },
+        "delta_mid_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": -0.00437,
+          "se": 0.0118,
+          "ci95": [
+            -0.0275,
+            0.01875
+          ]
+        },
+        "delta_mid_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": -0.005,
+          "se": 0.01198,
+          "ci95": [
+            -0.02848,
+            0.01848
+          ]
+        },
+        "arm_summary": {
+          "n_deals": 1000,
+          "n_games": 4000,
+          "ev": {
+            "n_deals": 1000,
+            "mean": -0.0025,
+            "se": 0.03708,
+            "ci95": [
+              -0.07519,
+              0.07019
+            ]
+          },
+          "wr_pct": {
+            "n_deals": 1000,
+            "mean": 48.375,
+            "se": 0.66965,
+            "ci95": [
+              47.06248,
+              49.68752
+            ]
+          },
+          "dw_pct": 23.88,
+          "dl_pct": 23.15,
+          "econ": {
+            "entry_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.09512,
+              "se": 0.04871,
+              "ci95": [
+                -0.1906,
+                0.00035
+              ]
+            },
+            "middle_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.14513,
+              "se": 0.04871,
+              "ci95": [
+                -0.2406,
+                -0.04965
+              ]
+            },
+            "middle_2x4x_uncapped": {
+              "n_deals": 1000,
+              "mean": -0.57038,
+              "se": 0.07796,
+              "ci95": [
+                -0.72317,
+                -0.41758
+              ]
+            },
+            "middle_2x4x_cap17_5": {
+              "n_deals": 1000,
+              "mean": -0.5575,
+              "se": 0.0762,
+              "ci95": [
+                -0.70685,
+                -0.40815
+              ]
+            },
+            "middle_2x4x_s1": {
+              "n_deals": 1000,
+              "mean": -0.75738,
+              "se": 0.07196,
+              "ci95": [
+                -0.89841,
+                -0.61634
+              ]
+            }
+          },
+          "decomp_middle_2x4x": {
+            "E_G": -0.0025,
+            "E_M": 1.6145,
+            "E_SM": 1.79662,
+            "opp_dbl_E_Mminus1_G": -0.60488,
+            "cov_M_G": -0.60334,
+            "self_dbl_E_Sminus1_MG": 0.187,
+            "fee": -0.15
+          },
+          "tail_net_le_neg8B_pct": 12.2
+        }
+      }
+    }
+  },
+  "v51_solo_v46": {
+    "n_deals": 1000,
+    "n_games": 4000,
+    "opp1_games_baseline": 1948,
+    "baseline": {
+      "n_deals": 1000,
+      "n_games": 4000,
+      "ev": {
+        "n_deals": 1000,
+        "mean": 0.084,
+        "se": 0.03369,
+        "ci95": [
+          0.01797,
+          0.15003
+        ]
+      },
+      "wr_pct": {
+        "n_deals": 1000,
+        "mean": 51.3,
+        "se": 0.59153,
+        "ci95": [
+          50.1406,
+          52.4594
+        ]
+      },
+      "dw_pct": 25.02,
+      "dl_pct": 23.23,
+      "econ": {
+        "entry_sym_2x": {
+          "n_deals": 1000,
+          "mean": -0.00287,
+          "se": 0.04377,
+          "ci95": [
+            -0.08866,
+            0.08291
+          ]
+        },
+        "middle_sym_2x": {
+          "n_deals": 1000,
+          "mean": -0.05288,
+          "se": 0.04377,
+          "ci95": [
+            -0.13866,
+            0.03291
+          ]
+        },
+        "middle_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": -0.46138,
+          "se": 0.07079,
+          "ci95": [
+            -0.60011,
+            -0.32264
+          ]
+        },
+        "middle_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": -0.45175,
+          "se": 0.06892,
+          "ci95": [
+            -0.58684,
+            -0.31666
+          ]
+        },
+        "middle_2x4x_s1": {
+          "n_deals": 1000,
+          "mean": -0.65913,
+          "se": 0.06656,
+          "ci95": [
+            -0.78959,
+            -0.52866
+          ]
+        }
+      },
+      "decomp_middle_2x4x": {
+        "E_G": 0.084,
+        "E_M": 1.6145,
+        "E_SM": 1.79662,
+        "opp_dbl_E_Mminus1_G": -0.59313,
+        "cov_M_G": -0.64474,
+        "self_dbl_E_Sminus1_MG": 0.19775,
+        "fee": -0.15
+      },
+      "tail_net_le_neg8B_pct": 11.72
+    },
+    "baseline_3p_diagnostics": {
+      "3p_hero_turns": 5537,
+      "opp_ctrl_turns": 2838,
+      "opp_ctrl_has_bomb": 2132,
+      "opp_ctrl_has_nb": 1592,
+      "p_ctrl_turns": 1255,
+      "opp_ctrl_pass": 1094,
+      "opp_ctrl_has_bomb_pass": 992,
+      "opp_ctrl_has_nb_pass": 368,
+      "p_ctrl_override": 426,
+      "opp_le8_has_bomb": 910,
+      "p_low_ctrl_turns": 451,
+      "p_low_ctrl_override": 104,
+      "opp_le8_has_bomb_pass": 287
+    },
+    "arms": {
+      "arm1_bomb_opp_le8": {
+        "trig_games": 210,
+        "trig_pct_all_games": 5.25,
+        "trig_pct_opp1_games": 10.78,
+        "mean_overrides_per_game": 0.053,
+        "zero_override_mismatches": 0,
+        "dl_saved_cnt": 30,
+        "dl_newly_caused_cnt": 27,
+        "delta_ev": {
+          "n_deals": 1000,
+          "mean": 0.00025,
+          "se": 0.00492,
+          "ci95": [
+            -0.00939,
+            0.00989
+          ]
+        },
+        "delta_ev_trig_only": {
+          "n_obs": 210,
+          "n_deals": 199,
+          "mean": 0.00476,
+          "se": 0.09391,
+          "ci95": [
+            -0.1793,
+            0.18883
+          ]
+        },
+        "delta_dl_pct": {
+          "n_deals": 1000,
+          "mean": -0.075,
+          "se": 0.18548,
+          "ci95": [
+            -0.43855,
+            0.28855
+          ]
+        },
+        "delta_mid_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": 0.001,
+          "se": 0.01065,
+          "ci95": [
+            -0.01987,
+            0.02187
+          ]
+        },
+        "delta_mid_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": 0.001,
+          "se": 0.01151,
+          "ci95": [
+            -0.02156,
+            0.02356
+          ]
+        },
+        "arm_summary": {
+          "n_deals": 1000,
+          "n_games": 4000,
+          "ev": {
+            "n_deals": 1000,
+            "mean": 0.08425,
+            "se": 0.03356,
+            "ci95": [
+              0.01846,
+              0.15004
+            ]
+          },
+          "wr_pct": {
+            "n_deals": 1000,
+            "mean": 51.3,
+            "se": 0.59153,
+            "ci95": [
+              50.1406,
+              52.4594
+            ]
+          },
+          "dw_pct": 25.02,
+          "dl_pct": 23.15,
+          "econ": {
+            "entry_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.00337,
+              "se": 0.04363,
+              "ci95": [
+                -0.08889,
+                0.08214
+              ]
+            },
+            "middle_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.05338,
+              "se": 0.04363,
+              "ci95": [
+                -0.13889,
+                0.03214
+              ]
+            },
+            "middle_2x4x_uncapped": {
+              "n_deals": 1000,
+              "mean": -0.46038,
+              "se": 0.07039,
+              "ci95": [
+                -0.59834,
+                -0.32241
+              ]
+            },
+            "middle_2x4x_cap17_5": {
+              "n_deals": 1000,
+              "mean": -0.45075,
+              "se": 0.06863,
+              "ci95": [
+                -0.58526,
+                -0.31624
+              ]
+            },
+            "middle_2x4x_s1": {
+              "n_deals": 1000,
+              "mean": -0.65738,
+              "se": 0.0663,
+              "ci95": [
+                -0.78732,
+                -0.52743
+              ]
+            }
+          },
+          "decomp_middle_2x4x": {
+            "E_G": 0.08425,
+            "E_M": 1.6145,
+            "E_SM": 1.79662,
+            "opp_dbl_E_Mminus1_G": -0.59162,
+            "cov_M_G": -0.6434,
+            "self_dbl_E_Sminus1_MG": 0.197,
+            "fee": -0.15
+          },
+          "tail_net_le_neg8B_pct": 11.6
+        }
+      },
+      "arm2_bomb_gap2": {
+        "trig_games": 349,
+        "trig_pct_all_games": 8.72,
+        "trig_pct_opp1_games": 17.92,
+        "mean_overrides_per_game": 0.0927,
+        "zero_override_mismatches": 0,
+        "dl_saved_cnt": 50,
+        "dl_newly_caused_cnt": 34,
+        "delta_ev": {
+          "n_deals": 1000,
+          "mean": 0.00975,
+          "se": 0.00588,
+          "ci95": [
+            -0.00178,
+            0.02128
+          ]
+        },
+        "delta_ev_trig_only": {
+          "n_obs": 349,
+          "n_deals": 310,
+          "mean": 0.11175,
+          "se": 0.06732,
+          "ci95": [
+            -0.02021,
+            0.2437
+          ]
+        },
+        "delta_dl_pct": {
+          "n_deals": 1000,
+          "mean": -0.4,
+          "se": 0.22614,
+          "ci95": [
+            -0.84324,
+            0.04324
+          ]
+        },
+        "delta_mid_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": 0.01813,
+          "se": 0.01239,
+          "ci95": [
+            -0.00616,
+            0.04241
+          ]
+        },
+        "delta_mid_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": 0.01975,
+          "se": 0.01267,
+          "ci95": [
+            -0.00509,
+            0.04459
+          ]
+        },
+        "arm_summary": {
+          "n_deals": 1000,
+          "n_games": 4000,
+          "ev": {
+            "n_deals": 1000,
+            "mean": 0.09375,
+            "se": 0.03355,
+            "ci95": [
+              0.02799,
+              0.15951
+            ]
+          },
+          "wr_pct": {
+            "n_deals": 1000,
+            "mean": 51.3,
+            "se": 0.59153,
+            "ci95": [
+              50.1406,
+              52.4594
+            ]
+          },
+          "dw_pct": 25.02,
+          "dl_pct": 22.82,
+          "econ": {
+            "entry_sym_2x": {
+              "n_deals": 1000,
+              "mean": 0.00788,
+              "se": 0.04375,
+              "ci95": [
+                -0.07788,
+                0.09363
+              ]
+            },
+            "middle_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.04213,
+              "se": 0.04375,
+              "ci95": [
+                -0.12788,
+                0.04363
+              ]
+            },
+            "middle_2x4x_uncapped": {
+              "n_deals": 1000,
+              "mean": -0.44163,
+              "se": 0.0707,
+              "ci95": [
+                -0.5802,
+                -0.30305
+              ]
+            },
+            "middle_2x4x_cap17_5": {
+              "n_deals": 1000,
+              "mean": -0.43363,
+              "se": 0.06889,
+              "ci95": [
+                -0.56865,
+                -0.2986
+              ]
+            },
+            "middle_2x4x_s1": {
+              "n_deals": 1000,
+              "mean": -0.6405,
+              "se": 0.06625,
+              "ci95": [
+                -0.77035,
+                -0.51065
+              ]
+            }
+          },
+          "decomp_middle_2x4x": {
+            "E_G": 0.09375,
+            "E_M": 1.6145,
+            "E_SM": 1.79662,
+            "opp_dbl_E_Mminus1_G": -0.58425,
+            "cov_M_G": -0.64186,
+            "self_dbl_E_Sminus1_MG": 0.19887,
+            "fee": -0.15
+          },
+          "tail_net_le_neg8B_pct": 11.53
+        }
+      },
+      "arm3_protect_p": {
+        "trig_games": 99,
+        "trig_pct_all_games": 2.48,
+        "trig_pct_opp1_games": 5.08,
+        "mean_overrides_per_game": 0.029,
+        "zero_override_mismatches": 0,
+        "dl_saved_cnt": 5,
+        "dl_newly_caused_cnt": 11,
+        "delta_ev": {
+          "n_deals": 1000,
+          "mean": -0.004,
+          "se": 0.0026,
+          "ci95": [
+            -0.00909,
+            0.00109
+          ]
+        },
+        "delta_ev_trig_only": {
+          "n_obs": 99,
+          "n_deals": 97,
+          "mean": -0.16162,
+          "se": 0.10414,
+          "ci95": [
+            -0.36573,
+            0.0425
+          ]
+        },
+        "delta_dl_pct": {
+          "n_deals": 1000,
+          "mean": 0.15,
+          "se": 0.09994,
+          "ci95": [
+            -0.04588,
+            0.34588
+          ]
+        },
+        "delta_mid_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": -0.00737,
+          "se": 0.00442,
+          "ci95": [
+            -0.01605,
+            0.0013
+          ]
+        },
+        "delta_mid_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": -0.00737,
+          "se": 0.00442,
+          "ci95": [
+            -0.01605,
+            0.0013
+          ]
+        },
+        "arm_summary": {
+          "n_deals": 1000,
+          "n_games": 4000,
+          "ev": {
+            "n_deals": 1000,
+            "mean": 0.08,
+            "se": 0.03374,
+            "ci95": [
+              0.01386,
+              0.14614
+            ]
+          },
+          "wr_pct": {
+            "n_deals": 1000,
+            "mean": 51.3,
+            "se": 0.59153,
+            "ci95": [
+              50.1406,
+              52.4594
+            ]
+          },
+          "dw_pct": 25.02,
+          "dl_pct": 23.38,
+          "econ": {
+            "entry_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.00837,
+              "se": 0.04382,
+              "ci95": [
+                -0.09426,
+                0.07751
+              ]
+            },
+            "middle_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.05838,
+              "se": 0.04382,
+              "ci95": [
+                -0.14426,
+                0.02751
+              ]
+            },
+            "middle_2x4x_uncapped": {
+              "n_deals": 1000,
+              "mean": -0.46875,
+              "se": 0.07088,
+              "ci95": [
+                -0.60768,
+                -0.32982
+              ]
+            },
+            "middle_2x4x_cap17_5": {
+              "n_deals": 1000,
+              "mean": -0.45913,
+              "se": 0.06902,
+              "ci95": [
+                -0.59441,
+                -0.32384
+              ]
+            },
+            "middle_2x4x_s1": {
+              "n_deals": 1000,
+              "mean": -0.66575,
+              "se": 0.06669,
+              "ci95": [
+                -0.79646,
+                -0.53504
+              ]
+            }
+          },
+          "decomp_middle_2x4x": {
+            "E_G": 0.08,
+            "E_M": 1.6145,
+            "E_SM": 1.79662,
+            "opp_dbl_E_Mminus1_G": -0.59575,
+            "cov_M_G": -0.64491,
+            "self_dbl_E_Sminus1_MG": 0.197,
+            "fee": -0.15
+          },
+          "tail_net_le_neg8B_pct": 11.85
+        }
+      },
+      "arm4_active_nb": {
+        "trig_games": 147,
+        "trig_pct_all_games": 3.67,
+        "trig_pct_opp1_games": 7.55,
+        "mean_overrides_per_game": 0.0403,
+        "zero_override_mismatches": 0,
+        "dl_saved_cnt": 18,
+        "dl_newly_caused_cnt": 14,
+        "delta_ev": {
+          "n_deals": 1000,
+          "mean": 0.0015,
+          "se": 0.00392,
+          "ci95": [
+            -0.00619,
+            0.00919
+          ]
+        },
+        "delta_ev_trig_only": {
+          "n_obs": 147,
+          "n_deals": 138,
+          "mean": 0.04082,
+          "se": 0.10723,
+          "ci95": [
+            -0.16936,
+            0.251
+          ]
+        },
+        "delta_dl_pct": {
+          "n_deals": 1000,
+          "mean": -0.1,
+          "se": 0.14146,
+          "ci95": [
+            -0.37726,
+            0.17726
+          ]
+        },
+        "delta_mid_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": 0.00563,
+          "se": 0.00859,
+          "ci95": [
+            -0.01121,
+            0.02246
+          ]
+        },
+        "delta_mid_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": 0.00625,
+          "se": 0.00884,
+          "ci95": [
+            -0.01107,
+            0.02357
+          ]
+        },
+        "arm_summary": {
+          "n_deals": 1000,
+          "n_games": 4000,
+          "ev": {
+            "n_deals": 1000,
+            "mean": 0.0855,
+            "se": 0.03375,
+            "ci95": [
+              0.01934,
+              0.15166
+            ]
+          },
+          "wr_pct": {
+            "n_deals": 1000,
+            "mean": 51.3,
+            "se": 0.59153,
+            "ci95": [
+              50.1406,
+              52.4594
+            ]
+          },
+          "dw_pct": 25.02,
+          "dl_pct": 23.12,
+          "econ": {
+            "entry_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.0005,
+              "se": 0.04384,
+              "ci95": [
+                -0.08643,
+                0.08543
+              ]
+            },
+            "middle_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.0505,
+              "se": 0.04384,
+              "ci95": [
+                -0.13643,
+                0.03543
+              ]
+            },
+            "middle_2x4x_uncapped": {
+              "n_deals": 1000,
+              "mean": -0.45513,
+              "se": 0.07076,
+              "ci95": [
+                -0.59381,
+                -0.31644
+              ]
+            },
+            "middle_2x4x_cap17_5": {
+              "n_deals": 1000,
+              "mean": -0.44613,
+              "se": 0.06886,
+              "ci95": [
+                -0.58109,
+                -0.31116
+              ]
+            },
+            "middle_2x4x_s1": {
+              "n_deals": 1000,
+              "mean": -0.6525,
+              "se": 0.06645,
+              "ci95": [
+                -0.78275,
+                -0.52225
+              ]
+            }
+          },
+          "decomp_middle_2x4x": {
+            "E_G": 0.0855,
+            "E_M": 1.6145,
+            "E_SM": 1.79662,
+            "opp_dbl_E_Mminus1_G": -0.588,
+            "cov_M_G": -0.64054,
+            "self_dbl_E_Sminus1_MG": 0.19737,
+            "fee": -0.15
+          },
+          "tail_net_le_neg8B_pct": 11.58
+        }
+      },
+      "arm5_combined": {
+        "trig_games": 389,
+        "trig_pct_all_games": 9.72,
+        "trig_pct_opp1_games": 19.97,
+        "mean_overrides_per_game": 0.1108,
+        "zero_override_mismatches": 0,
+        "dl_saved_cnt": 43,
+        "dl_newly_caused_cnt": 44,
+        "delta_ev": {
+          "n_deals": 1000,
+          "mean": -0.004,
+          "se": 0.00617,
+          "ci95": [
+            -0.01609,
+            0.00809
+          ]
+        },
+        "delta_ev_trig_only": {
+          "n_obs": 389,
+          "n_deals": 349,
+          "mean": -0.04113,
+          "se": 0.06337,
+          "ci95": [
+            -0.16534,
+            0.08308
+          ]
+        },
+        "delta_dl_pct": {
+          "n_deals": 1000,
+          "mean": 0.025,
+          "se": 0.22787,
+          "ci95": [
+            -0.42163,
+            0.47163
+          ]
+        },
+        "delta_mid_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": -0.00575,
+          "se": 0.01268,
+          "ci95": [
+            -0.03061,
+            0.01911
+          ]
+        },
+        "delta_mid_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": -0.00675,
+          "se": 0.01312,
+          "ci95": [
+            -0.03247,
+            0.01897
+          ]
+        },
+        "arm_summary": {
+          "n_deals": 1000,
+          "n_games": 4000,
+          "ev": {
+            "n_deals": 1000,
+            "mean": 0.08,
+            "se": 0.03368,
+            "ci95": [
+              0.01399,
+              0.14601
+            ]
+          },
+          "wr_pct": {
+            "n_deals": 1000,
+            "mean": 51.3,
+            "se": 0.59153,
+            "ci95": [
+              50.1406,
+              52.4594
+            ]
+          },
+          "dw_pct": 25.02,
+          "dl_pct": 23.25,
+          "econ": {
+            "entry_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.0095,
+              "se": 0.04385,
+              "ci95": [
+                -0.09544,
+                0.07644
+              ]
+            },
+            "middle_sym_2x": {
+              "n_deals": 1000,
+              "mean": -0.0595,
+              "se": 0.04385,
+              "ci95": [
+                -0.14544,
+                0.02644
+              ]
+            },
+            "middle_2x4x_uncapped": {
+              "n_deals": 1000,
+              "mean": -0.46813,
+              "se": 0.0706,
+              "ci95": [
+                -0.60649,
+                -0.32976
+              ]
+            },
+            "middle_2x4x_cap17_5": {
+              "n_deals": 1000,
+              "mean": -0.4575,
+              "se": 0.06874,
+              "ci95": [
+                -0.59223,
+                -0.32277
+              ]
+            },
+            "middle_2x4x_s1": {
+              "n_deals": 1000,
+              "mean": -0.66175,
+              "se": 0.06623,
+              "ci95": [
+                -0.79156,
+                -0.53194
+              ]
+            }
+          },
+          "decomp_middle_2x4x": {
+            "E_G": 0.08,
+            "E_M": 1.6145,
+            "E_SM": 1.79662,
+            "opp_dbl_E_Mminus1_G": -0.59175,
+            "cov_M_G": -0.64091,
+            "self_dbl_E_Sminus1_MG": 0.19362,
+            "fee": -0.15
+          },
+          "tail_net_le_neg8B_pct": 11.72
+        }
+      }
+    }
+  },
+  "a100_solo_avg_diag_ref": {
+    "n_deals": 1000,
+    "n_games": 4000,
+    "opp1_games_baseline": 2062,
+    "baseline": {
+      "n_deals": 1000,
+      "n_games": 4000,
+      "ev": {
+        "n_deals": 1000,
+        "mean": -0.034,
+        "se": 0.03839,
+        "ci95": [
+          -0.10924,
+          0.04124
+        ]
+      },
+      "wr_pct": {
+        "n_deals": 1000,
+        "mean": 48.45,
+        "se": 0.6814,
+        "ci95": [
+          47.11445,
+          49.78555
+        ]
+      },
+      "dw_pct": 23.08,
+      "dl_pct": 23.38,
+      "econ": {
+        "entry_sym_2x": {
+          "n_deals": 1000,
+          "mean": -0.1225,
+          "se": 0.04881,
+          "ci95": [
+            -0.21817,
+            -0.02683
+          ]
+        },
+        "middle_sym_2x": {
+          "n_deals": 1000,
+          "mean": -0.1725,
+          "se": 0.04881,
+          "ci95": [
+            -0.26817,
+            -0.07683
+          ]
+        },
+        "middle_2x4x_uncapped": {
+          "n_deals": 1000,
+          "mean": -0.58075,
+          "se": 0.07794,
+          "ci95": [
+            -0.73351,
+            -0.42799
+          ]
+        },
+        "middle_2x4x_cap17_5": {
+          "n_deals": 1000,
+          "mean": -0.57463,
+          "se": 0.07596,
+          "ci95": [
+            -0.72351,
+            -0.42574
+          ]
+        },
+        "middle_2x4x_s1": {
+          "n_deals": 1000,
+          "mean": -0.77475,
+          "se": 0.0728,
+          "ci95": [
+            -0.91743,
+            -0.63207
+          ]
+        }
+      },
+      "decomp_middle_2x4x": {
+        "E_G": -0.034,
+        "E_M": 1.6145,
+        "E_SM": 1.79662,
+        "opp_dbl_E_Mminus1_G": -0.59075,
+        "cov_M_G": -0.56986,
+        "self_dbl_E_Sminus1_MG": 0.194,
+        "fee": -0.15
+      },
+      "tail_net_le_neg8B_pct": 12.03
+    },
+    "baseline_3p_diagnostics": {
+      "3p_hero_turns": 5800,
+      "opp_ctrl_turns": 3025,
+      "opp_ctrl_pass": 1030,
+      "opp_ctrl_has_bomb": 1975,
+      "opp_ctrl_has_bomb_pass": 855,
+      "opp_ctrl_has_nb": 1894,
+      "p_ctrl_turns": 1372,
+      "p_ctrl_override": 456,
+      "opp_ctrl_has_nb_pass": 420,
+      "opp_le8_has_bomb": 581,
+      "p_low_ctrl_turns": 329,
+      "p_low_ctrl_override": 79,
+      "opp_le8_has_bomb_pass": 137
+    },
+    "arms": {}
+  }
+}

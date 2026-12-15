@@ -105,6 +105,7 @@ class ReplayedDecision:
     all_hands: list[list[str]]  # privileged, ONLY for team_belief labels
     value_target: float | None
     value_valid: bool
+    finish_rank: int | None = None
 
 
 @dataclass
@@ -132,6 +133,31 @@ def _extract_level(events: list[dict[str, Any]]) -> str | None:
         if isinstance(host, dict) and host.get("level") is not None:
             return kscb_level_to_rank(int(host["level"]))
     return None
+
+
+def _extract_finish_ranks(
+    round_obj: dict[str, Any],
+    uid_to_seat: dict[str, int],
+) -> dict[int, int]:
+    """Extract per-seat finishing rank (1..4) when present in round result."""
+    result = round_obj.get("result")
+    if not isinstance(result, dict):
+        return {}
+    players = result.get("players")
+    if not isinstance(players, list) or len(players) != 4:
+        return {}
+    ranks: dict[int, int] = {}
+    for p in players:
+        uid = p.get("uid")
+        win_idx = p.get("win_index")
+        if uid in uid_to_seat and win_idx is not None:
+            try:
+                r = int(round(float(win_idx)))
+            except (TypeError, ValueError):
+                continue
+            if 1 <= r <= 4:
+                ranks[uid_to_seat[uid]] = r
+    return ranks
 
 
 def _extract_value_targets(
@@ -342,6 +368,7 @@ def replay_kscb_round(
     first_seat = uid_to_seat[first_uid]
 
     value_targets, value_valid = _extract_value_targets(round_obj, uid_to_seat)
+    finish_ranks = _extract_finish_ranks(round_obj, uid_to_seat)
 
     game = _build_engine_from_hands(hands_engine=hands, level=level, first_player=first_seat)
     history: list[dict[str, Any]] = []
@@ -403,6 +430,7 @@ def replay_kscb_round(
                     all_hands=all_hands,
                     value_target=value_targets[seat] if value_targets is not None else None,
                     value_valid=value_valid,
+                    finish_rank=finish_ranks.get(seat),
                 )
             )
 
