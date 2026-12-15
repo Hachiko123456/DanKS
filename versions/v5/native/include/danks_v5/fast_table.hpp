@@ -228,6 +228,11 @@ struct FastTable {
     // Non-mutating helper returning a cloned table with hidden hands redealt for `my_seat`.
     FastTable sample_consistent_world(uint8_t my_seat, uint64_t seed) const;
 
+    // Shared-hand CRN multi-world redeal: preserves BOTH `my_seat` AND `partner_seat = (my_seat + 2) & 3`
+    // exactly, and deterministically redeals ONLY the 2 opposing seats preserving their exact counts.
+    void redeal_two_enemies(uint8_t my_seat, uint64_t seed);
+    FastTable sample_consistent_2enemy_world(uint8_t my_seat, uint64_t seed) const;
+
     // Reset from explicit 4x27 physical card IDs (0..53); verifies exact 108-card double-deck conservation.
     void reset_from_hands(
         uint8_t lvl,

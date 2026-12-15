@@ -1057,8 +1057,14 @@ class PPOTrainerV5:
         assert oracle is not None
         return oracle(full_state, history, partner_mode, opponent_bucket)
 
-    def _call_v_pub_direct(self, state_feats: Tensor, history: Tensor) -> Tensor:
-        h_s = self._raw_model.state_encoder(state_feats, history)
+    def _call_v_pub_direct(
+        self,
+        state_feats: Tensor,
+        history: Tensor,
+        partner_state: Tensor | None = None,
+    ) -> Tensor:
+        ps = partner_state if getattr(self._raw_model.config, "native_shared_4p", False) else None
+        h_s = self._raw_model.state_encoder(state_feats, history, partner_state=ps)
         return self._raw_model.v_pub_head(h_s)
 
     def _apply_actor_lr_for_unfrozen_step(self) -> float:
@@ -1438,6 +1444,7 @@ class PPOTrainerV5:
                     pm_all = gpu_tensors["partner_mode"]
                     ob_all = gpu_tensors["opponent_bucket"]
                     st_all = gpu_tensors["state_feats"]
+                    ps_all = gpu_tensors.get("partner_state")
                     ret_all = gpu_tensors["returns"]
                     assert fs_all is not None and hist_all is not None
                     assert pm_all is not None and st_all is not None and ret_all is not None
@@ -1473,6 +1480,7 @@ class PPOTrainerV5:
                                 vp = self._call_v_pub_direct(
                                     st_all.index_select(0, idx_slice_t),
                                     hist_all.index_select(0, idx_slice_t),
+                                    ps_all.index_select(0, idx_slice_t) if ps_all is not None else None,
                                 )
                             v_pub_chunks.append(vp.float())
                         v_pub_preds = torch.cat(v_pub_chunks, dim=0)
@@ -1524,8 +1532,15 @@ class PPOTrainerV5:
                             hist = torch.from_numpy(
                                 np.ascontiguousarray(buffer.history[idx_slice])
                             ).to(device=self.device, dtype=torch.float32)
+                            ps_cpu = (
+                                torch.from_numpy(
+                                    np.ascontiguousarray(buffer.partner_state[idx_slice])
+                                ).to(device=self.device, dtype=torch.float32)
+                                if buffer.partner_state is not None
+                                else None
+                            )
                             with self._autocast_context():
-                                vp = self._call_v_pub_direct(st, hist)
+                                vp = self._call_v_pub_direct(st, hist, ps_cpu)
                             v_pub_chunks.append(vp.float().cpu())
                         v_pub_preds = torch.cat(v_pub_chunks, dim=0)
                         if not bool(torch.isfinite(v_pub_preds).all().item()):
@@ -2030,8 +2045,13 @@ class PPOTrainerV5:
                             v_pub_pred: Tensor | None = None
                             if wild_count > 0 and self.config.v_pub_coef > 0.0:
                                 with torch.no_grad():
+                                    ps_v = (
+                                        mb.partner_state
+                                        if getattr(self._raw_model.config, "native_shared_4p", False)
+                                        else None
+                                    )
                                     h_s_detached = self._raw_model.state_encoder(
-                                        mb.state_feats, mb.history
+                                        mb.state_feats, mb.history, partner_state=ps_v
                                     ).detach()
                                 v_pub_pred = self._raw_model.v_pub_head(h_s_detached)
                             pub_out = None
@@ -2336,8 +2356,11 @@ class PPOTrainerV5:
                                 dist_weight=float(self.config.belief_dist_weight),
                                 bomb_weight=float(self.config.belief_bomb_weight),
                                 enemy_only=bool(
-                                    getattr(self._raw_model.config, "use_partner_belief_override", False)
-                                    and mb.partner_belief_gt is not None
+                                    getattr(self._raw_model.config, "native_shared_4p", False)
+                                    or (
+                                        getattr(self._raw_model.config, "use_partner_belief_override", False)
+                                        and mb.partner_belief_gt is not None
+                                    )
                                 ),
                             )
                             layer2_finite = layer2_finite & torch.isfinite(belief_loss_t)

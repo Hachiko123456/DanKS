@@ -122,6 +122,71 @@ FastTable FastTable::sample_consistent_world(uint8_t my_seat, uint64_t seed) con
     return world;
 }
 
+void FastTable::redeal_two_enemies(uint8_t my_seat, uint64_t seed) {
+    if (my_seat >= 4) {
+        throw std::invalid_argument("FastTable::redeal_two_enemies: my_seat out of range [0, 3]");
+    }
+    const uint8_t partner_seat = static_cast<uint8_t>((my_seat + 2u) & 3u);
+    const uint8_t e1 = static_cast<uint8_t>((my_seat + 1u) & 3u);
+    const uint8_t e2 = static_cast<uint8_t>((my_seat + 3u) & 3u);
+    const int need_e1 = static_cast<int>(hands[e1].total);
+    const int need_e2 = static_cast<int>(hands[e2].total);
+    const int expected_enemy = need_e1 + need_e2;
+
+    uint8_t pool[108]{};
+    int pool_len = 0;
+    for (int c = 0; c < CARD_DIM; ++c) {
+        int played_sum = 0;
+        for (int s = 0; s < 4; ++s) {
+            played_sum += static_cast<int>(played_by_seat[s][c]);
+        }
+        const int rem = 2 - static_cast<int>(hands[my_seat].cnt[c])
+                          - static_cast<int>(hands[partner_seat].cnt[c])
+                          - played_sum;
+        if (rem < 0 || rem > 2) {
+            throw std::runtime_error(
+                "FastTable::redeal_two_enemies: 108-card double-deck conservation violated"
+            );
+        }
+        for (int k = 0; k < rem; ++k) {
+            pool[pool_len++] = static_cast<uint8_t>(c);
+        }
+    }
+    if (pool_len != expected_enemy) {
+        throw std::runtime_error(
+            "FastTable::redeal_two_enemies: enemy card pool count disagrees with enemy seat totals"
+        );
+    }
+
+    uint64_t rng = seed;
+    for (int i = pool_len - 1; i > 0; --i) {
+        const int j = static_cast<int>(splitmix64_next(rng) % static_cast<uint64_t>(i + 1));
+        std::swap(pool[i], pool[j]);
+    }
+
+    int cursor = 0;
+    const uint8_t enemies[2]{e1, e2};
+    const int needs[2]{need_e1, need_e2};
+    for (int idx = 0; idx < 2; ++idx) {
+        const uint8_t s = enemies[idx];
+        hands[s].clear();
+        for (int k = 0; k < needs[idx]; ++k) {
+            ++hands[s].cnt[pool[cursor++]];
+        }
+        hands[s].rebuild_from_counts(lvl_idx);
+    }
+
+    if (!done && (current_seat == e1 || current_seat == e2)) {
+        refresh_legal_actions();
+    }
+}
+
+FastTable FastTable::sample_consistent_2enemy_world(uint8_t my_seat, uint64_t seed) const {
+    FastTable world = clone();
+    world.redeal_two_enemies(my_seat, seed);
+    return world;
+}
+
 void FastTable::reset_from_hands(
     uint8_t lvl,
     uint8_t fp,

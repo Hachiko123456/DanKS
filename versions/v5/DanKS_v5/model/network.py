@@ -54,6 +54,8 @@ from DanKS_v5.core.schema import (
     PARTNER_BELIEF_GT_DIM,
     PARTNER_MODE_DIM,
     PARTNER_STATE_DIM,
+    PARTNER_STATE_OFFSET_HAND_LVL,
+    PARTNER_STATE_OFFSET_HAND_NAT,
     PARTNER_SYNERGY_DIM,
     SCHEMA_VERSION,
     SHARED_SCHEMA_VERSION,
@@ -64,6 +66,7 @@ from DanKS_v5.core.schema import (
     STATE_OFFSET_MY_HAND_LVL,
     STATE_OFFSET_MY_HAND_NAT,
     STATE_OFFSET_PLAYED_OTHERS,
+    STATE_OFFSET_PUBLIC_COUNTS,
     STATE_OFFSET_UNSEEN_LVL,
     STATE_OFFSET_UNSEEN_NAT,
 )
@@ -117,8 +120,9 @@ class ModelConfig:
     use_own_kind_rel_cmp: bool = True
     use_card_conv: bool = True
 
-    # Dual Shared-Hand extension (`danks_v5_dual_shared_v1`, zero-OOD additive)
+    # Dual Shared-Hand extension (`danks_v5_dual_shared_v1`, zero-OOD additive OR native 4-partition)
     shared_partner_hand: bool = False
+    native_shared_4p: bool = False
     use_partner_belief_override: bool = False
     use_partner_action_synergy: bool = False
     partner_state_dim: int = PARTNER_STATE_DIM
@@ -175,10 +179,16 @@ class ModelConfig:
         self.use_own_kind_rel_cmp = bool(self.use_own_kind_rel_cmp)
         self.use_card_conv = bool(self.use_card_conv)
         self.shared_partner_hand = bool(self.shared_partner_hand)
+        self.native_shared_4p = bool(self.native_shared_4p)
         self.use_partner_belief_override = bool(self.use_partner_belief_override)
         self.use_partner_action_synergy = bool(self.use_partner_action_synergy)
         if self.use_per_action_belief and not self.use_belief_in_actor:
             raise ValueError("use_per_action_belief=True requires use_belief_in_actor=True")
+        if self.native_shared_4p:
+            if not self.shared_partner_hand:
+                raise ValueError("native_shared_4p=True requires shared_partner_hand=True")
+            if not self.use_belief_in_actor:
+                raise ValueError("native_shared_4p=True requires use_belief_in_actor=True")
         if self.use_partner_action_synergy and not self.shared_partner_hand:
             raise ValueError("use_partner_action_synergy=True requires shared_partner_hand=True")
         if self.use_partner_belief_override and not self.use_belief_in_actor:
@@ -218,6 +228,49 @@ class ModelConfig:
             oracle_res_hidden_dim=320,
             oracle_num_res_blocks=2,
             oracle_head_hidden=128,
+        )
+
+    @classmethod
+    def twin_compact(cls, *, native_shared_4p: bool = False) -> ModelConfig:
+        """~3.9M deployable twin config for fast, matched-capacity Blind vs Native-Shared verification.
+
+        Retains full 3-layer Seat-Attentive History Transformer and 3-round O(N) ActionSetInteraction
+        while keeping Blind (~3.92M) and Native-Shared-4P (~3.97M) within ~1.2% deployable params.
+        """
+        is_native = bool(native_shared_4p)
+        return cls(
+            arch_version="v50_twin_native_shared_4p" if is_native else "v50_twin_blind",
+            shared_partner_hand=is_native,
+            native_shared_4p=is_native,
+            use_partner_belief_override=False,
+            use_partner_action_synergy=is_native,
+            d_model=256,
+            d_action=128,
+            state_hidden_dim=320,
+            state_res_hidden_dim=320,
+            state_num_res_blocks=2,
+            card_conv_channels=48,
+            card_out_dim=160,
+            history_d_model=128,
+            history_num_layers=3,
+            history_num_heads=4,
+            history_ff_dim=256,
+            action_num_res_blocks=2,
+            action_res_hidden_dim=192,
+            film_hidden_dim=256,
+            num_inducing_queries=4,
+            query_dim=32,
+            interaction_rounds=3,
+            ctx_hidden_dim=256,
+            policy_res_blocks=1,
+            policy_res_hidden_dim=192,
+            policy_head_hidden=96,
+            belief_hidden_dim=256,
+            oracle_gru_hidden=128,
+            oracle_hidden_dim=384,
+            oracle_res_hidden_dim=384,
+            oracle_num_res_blocks=2,
+            oracle_head_hidden=192,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -349,12 +402,26 @@ class GPUActionFeatureExpanderV5(nn.Module):
     belief_cat_mats: Tensor
     belief_to_lvl_rank: Tensor
 
-    def __init__(self, action_dim: int = ACTION_DIM, *, use_per_action_belief: bool = True) -> None:
+    def __init__(
+        self,
+        action_dim: int = ACTION_DIM,
+        *,
+        use_per_action_belief: bool = True,
+        native_shared_4p: bool = False,
+        use_native_action_synergy: bool = False,
+        partner_synergy_dim: int = PARTNER_SYNERGY_DIM,
+    ) -> None:
         super().__init__()
         self.action_dim = int(action_dim)
         self.use_per_action_belief = bool(use_per_action_belief)
-        self.expanded_dim = self.action_dim + self.BASE_EXTRA_DIM + (
-            self.BELIEF_EXTRA_DIM if self.use_per_action_belief else 0
+        self.native_shared_4p = bool(native_shared_4p)
+        self.use_native_action_synergy = bool(use_native_action_synergy)
+        self.partner_synergy_dim = int(partner_synergy_dim)
+        self.expanded_dim = (
+            self.action_dim
+            + self.BASE_EXTRA_DIM
+            + (self.BELIEF_EXTRA_DIM if self.use_per_action_belief else 0)
+            + (self.partner_synergy_dim if self.use_native_action_synergy else 0)
         )
         self.register_buffer(
             "level_perms",
@@ -386,6 +453,8 @@ class GPUActionFeatureExpanderV5(nn.Module):
         b_bomb_probs: Tensor | None = None,
         seg_ids: Tensor | None = None,
         action_offsets: Tensor | None = None,
+        partner_state: Tensor | None = None,
+        action_synergy: Tensor | None = None,
     ) -> Tensor:
         batch_size = int(state_vec.shape[0])
         total_n = int(flat_actions.shape[0])
@@ -400,12 +469,30 @@ class GPUActionFeatureExpanderV5(nn.Module):
         unseen_lvl_f = state_vec[:, STATE_OFFSET_UNSEEN_LVL : STATE_OFFSET_UNSEEN_LVL + CARD_DIM].float()
         lvl_idx = state_vec[:, STATE_OFFSET_LEVEL_OH : STATE_OFFSET_LEVEL_OH + NUM_LEVELS].argmax(dim=-1)
 
+        if self.native_shared_4p:
+            if partner_state is None:
+                raise ValueError("native_shared_4p=True requires partner_state in GPUActionFeatureExpanderV5")
+            partner_nat_norm_f = partner_state[
+                :, PARTNER_STATE_OFFSET_HAND_NAT : PARTNER_STATE_OFFSET_HAND_NAT + CARD_DIM
+            ].float()
+            partner_lvl_norm_f = partner_state[
+                :, PARTNER_STATE_OFFSET_HAND_LVL : PARTNER_STATE_OFFSET_HAND_LVL + CARD_DIM
+            ].float()
+            partner_nat_f = partner_nat_norm_f * 2.0
+            enemy_nat_f = (unseen_nat_f - partner_nat_f).clamp(min=0.0, max=2.0)
+            enemy_lvl_f = (unseen_lvl_f - partner_lvl_norm_f).clamp(min=0.0, max=1.0)
+            threat_lvl_f = enemy_lvl_f
+        else:
+            partner_nat_f = None
+            enemy_nat_f = None
+            threat_lvl_f = unseen_lvl_f
+
         played_nat = flat_actions[:, ACTION_OFFSET_PLAYED_NAT : ACTION_OFFSET_PLAYED_NAT + CARD_DIM]
 
         unseen_rank_raw = torch.cat(
             [
-                unseen_lvl_f[:, :52].view(batch_size, 4, 13).sum(dim=1) * 2.0,
-                unseen_lvl_f[:, 52:54] * 2.0,
+                threat_lvl_f[:, :52].view(batch_size, 4, 13).sum(dim=1) * 2.0,
+                threat_lvl_f[:, 52:54] * 2.0,
             ],
             dim=-1,
         )  # [B, 15]
@@ -465,8 +552,17 @@ class GPUActionFeatureExpanderV5(nn.Module):
 
             cat_mat = self.belief_cat_mats[lvl_idx]          # [B, 54, 16]
             to_lvl_mat = self.belief_to_lvl_rank[lvl_idx]    # [B, 16, 15]
-            unseen_cat = torch.bmm(unseen_nat_f.unsqueeze(1), cat_mat).squeeze(1)  # [B, 16]
-            exp_seat_cat = bd * unseen_cat.unsqueeze(1)      # [B, 3, 16]
+            if self.native_shared_4p:
+                assert enemy_nat_f is not None and partner_nat_f is not None
+                enemy_cat = torch.bmm(enemy_nat_f.unsqueeze(1), cat_mat).squeeze(1)      # [B, 16]
+                partner_cat = torch.bmm(partner_nat_f.unsqueeze(1), cat_mat).squeeze(1)  # [B, 16]
+                exp_seat_cat = torch.stack(
+                    [bd[:, 0, :] * enemy_cat, partner_cat, bd[:, 2, :] * enemy_cat],
+                    dim=1,
+                )  # [B, 3, 16]
+            else:
+                unseen_cat = torch.bmm(unseen_nat_f.unsqueeze(1), cat_mat).squeeze(1)  # [B, 16]
+                exp_seat_cat = bd * unseen_cat.unsqueeze(1)      # [B, 3, 16]
             exp_seat_rank = torch.bmm(exp_seat_cat, to_lvl_mat)  # [B, 3, 15]
             exp_seat_higher = torch.matmul(exp_seat_rank, self.upper_tri_15.transpose(0, 1))  # [B, 3, 15]
 
@@ -545,6 +641,14 @@ class GPUActionFeatureExpanderV5(nn.Module):
                 dim=-1,
             ).to(dtype=out_dtype)  # [total_N, 16]
             parts.append(belief_act_feat)
+
+        if self.use_native_action_synergy:
+            if action_synergy is None:
+                raise ValueError(
+                    "use_native_action_synergy=True requires action_synergy in GPUActionFeatureExpanderV5"
+                )
+            syn_w = action_synergy if action_synergy.dtype == out_dtype else action_synergy.to(dtype=out_dtype)
+            parts.append(syn_w)
 
         return torch.cat(parts, dim=-1)
 
@@ -709,10 +813,16 @@ class PublicStateEncoderV5(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
         self.config = config
+        self.native_shared_4p = bool(config.native_shared_4p)
         s_h = config.state_hidden_dim
         d = config.d_model
 
-        self.state_in = nn.Linear(config.state_dim, s_h)
+        state_in_dim = (
+            int(config.state_dim) + int(config.partner_state_dim)
+            if self.native_shared_4p
+            else int(config.state_dim)
+        )
+        self.state_in = nn.Linear(state_in_dim, s_h)
         self.state_in_norm = nn.LayerNorm(s_h)
         self.state_act = nn.SiLU()
         self.state_blocks = nn.ModuleList(
@@ -725,7 +835,8 @@ class PublicStateEncoderV5(nn.Module):
         if self.use_card_conv:
             c = int(config.card_conv_channels)
             c_out = int(config.card_out_dim)
-            self.card_conv1 = nn.Conv1d(28, c, kernel_size=3, padding=1)
+            card_in_ch = 36 if self.native_shared_4p else 28
+            self.card_conv1 = nn.Conv1d(card_in_ch, c, kernel_size=3, padding=1)
             self.card_act1 = nn.SiLU()
             self.card_conv2 = nn.Conv1d(c, c, kernel_size=5, padding=2)
             self.card_act2 = nn.SiLU()
@@ -750,34 +861,90 @@ class PublicStateEncoderV5(nn.Module):
         _init_linear(self.fuse_proj, gain=math.sqrt(2.0))
         _init_layernorm(self.fuse_norm)
 
-    def _encode_card_grid(self, state_vec: Tensor) -> Tensor:
+    def _encode_card_grid(
+        self,
+        state_vec: Tensor,
+        *,
+        partner_nat: Tensor | None = None,
+        partner_lvl: Tensor | None = None,
+        enemy_nat: Tensor | None = None,
+        enemy_lvl: Tensor | None = None,
+    ) -> Tensor:
         b = int(state_vec.shape[0])
         p0 = state_vec[:, STATE_OFFSET_MY_HAND_NAT : STATE_OFFSET_MY_HAND_NAT + 52].view(b, 4, 13)
         p1 = state_vec[:, STATE_OFFSET_MY_HAND_LVL : STATE_OFFSET_MY_HAND_LVL + 52].view(b, 4, 13)
-        p2 = state_vec[:, STATE_OFFSET_UNSEEN_NAT : STATE_OFFSET_UNSEEN_NAT + 52].view(b, 4, 13)
-        p3 = state_vec[:, STATE_OFFSET_UNSEEN_LVL : STATE_OFFSET_UNSEEN_LVL + 52].view(b, 4, 13)
         po = STATE_OFFSET_PLAYED_OTHERS
-        p4 = state_vec[:, po : po + 52].view(b, 4, 13)
-        p5 = state_vec[:, po + CARD_DIM : po + CARD_DIM + 52].view(b, 4, 13)
-        p6 = state_vec[:, po + 2 * CARD_DIM : po + 2 * CARD_DIM + 52].view(b, 4, 13)
+        p_pl0 = state_vec[:, po : po + 52].view(b, 4, 13)
+        p_pl1 = state_vec[:, po + CARD_DIM : po + CARD_DIM + 52].view(b, 4, 13)
+        p_pl2 = state_vec[:, po + 2 * CARD_DIM : po + 2 * CARD_DIM + 52].view(b, 4, 13)
 
-        grid = torch.cat([p0, p1, p2, p3, p4, p5, p6], dim=1)  # [B, 28, 13]
+        if self.native_shared_4p:
+            assert partner_nat is not None and partner_lvl is not None
+            assert enemy_nat is not None and enemy_lvl is not None
+            pp0 = partner_nat[:, :52].view(b, 4, 13)
+            pp1 = partner_lvl[:, :52].view(b, 4, 13)
+            pe0 = enemy_nat[:, :52].view(b, 4, 13)
+            pe1 = enemy_lvl[:, :52].view(b, 4, 13)
+            grid = torch.cat([p0, p1, pp0, pp1, pe0, pe1, p_pl0, p_pl1, p_pl2], dim=1)  # [B, 36, 13]
+        else:
+            p2 = state_vec[:, STATE_OFFSET_UNSEEN_NAT : STATE_OFFSET_UNSEEN_NAT + 52].view(b, 4, 13)
+            p3 = state_vec[:, STATE_OFFSET_UNSEEN_LVL : STATE_OFFSET_UNSEEN_LVL + 52].view(b, 4, 13)
+            grid = torch.cat([p0, p1, p2, p3, p_pl0, p_pl1, p_pl2], dim=1)  # [B, 28, 13]
         h = self.card_act1(self.card_conv1(grid))
         h = self.card_act2(self.card_conv2(h))
         return self.card_out_act(self.card_norm(self.card_proj(h.flatten(1))))
 
-    def forward(self, state_vec: Tensor, history_seq: Tensor) -> Tensor:
+    def forward(
+        self,
+        state_vec: Tensor,
+        history_seq: Tensor,
+        partner_state: Tensor | None = None,
+    ) -> Tensor:
         batch_size = int(state_vec.shape[0])
         if batch_size == 0:
             return state_vec.new_empty((0, self.config.d_model))
 
-        x = self.state_act(self.state_in_norm(self.state_in(state_vec)))
+        partner_nat: Tensor | None = None
+        partner_lvl: Tensor | None = None
+        enemy_nat: Tensor | None = None
+        enemy_lvl: Tensor | None = None
+
+        if self.native_shared_4p:
+            if partner_state is None:
+                raise ValueError("native_shared_4p=True requires partner_state in PublicStateEncoderV5")
+            ps_w = partner_state if partner_state.dtype == state_vec.dtype else partner_state.to(dtype=state_vec.dtype)
+            partner_nat = ps_w[:, PARTNER_STATE_OFFSET_HAND_NAT : PARTNER_STATE_OFFSET_HAND_NAT + CARD_DIM]
+            partner_lvl = ps_w[:, PARTNER_STATE_OFFSET_HAND_LVL : PARTNER_STATE_OFFSET_HAND_LVL + CARD_DIM]
+            unseen_nat = state_vec[:, STATE_OFFSET_UNSEEN_NAT : STATE_OFFSET_UNSEEN_NAT + CARD_DIM]
+            unseen_lvl = state_vec[:, STATE_OFFSET_UNSEEN_LVL : STATE_OFFSET_UNSEEN_LVL + CARD_DIM]
+            enemy_nat = (unseen_nat - partner_nat).clamp(min=0.0, max=1.0)
+            enemy_lvl = (unseen_lvl - partner_lvl).clamp(min=0.0, max=1.0)
+            state_input = torch.cat(
+                [
+                    state_vec[:, :STATE_OFFSET_UNSEEN_NAT],
+                    enemy_nat,
+                    enemy_lvl,
+                    state_vec[:, STATE_OFFSET_PLAYED_OTHERS:],
+                    ps_w,
+                ],
+                dim=-1,
+            )  # [B, 738]
+        else:
+            state_input = state_vec
+
+        x = self.state_act(self.state_in_norm(self.state_in(state_input)))
         for block in self.state_blocks:
             x = block(x)
 
         h_hist = self.history_encoder(history_seq)
         if self.use_card_conv:
-            h_card = self._encode_card_grid(state_vec)
+            h_card = self._encode_card_grid(
+                state_vec,
+                partner_nat=partner_nat,
+                partner_lvl=partner_lvl,
+                enemy_nat=enemy_nat,
+                enemy_lvl=enemy_lvl,
+            )
             cat_feat = torch.cat([x, h_card, h_hist], dim=-1)
         else:
             cat_feat = torch.cat([x, h_hist], dim=-1)
@@ -1314,6 +1481,58 @@ def apply_partner_belief_override(
     return b_dist_probs, b_bomb_probs
 
 
+def apply_native_2enemy_belief(
+    state_vec: Tensor,
+    b_dist_logits: Tensor,
+    b_bomb_logits: Tensor,
+    partner_belief_gt: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Compute exact 2-enemy conserved belief with hard 0/1 3-player endgame clamping.
+
+    Strictly detached float32 and ONNX opset-18 safe (zero in-place writes, zero NonZero).
+    """
+    batch_size = int(b_dist_logits.shape[0])
+    next_alive = (
+        state_vec[:, STATE_OFFSET_PUBLIC_COUNTS + 1 : STATE_OFFSET_PUBLIC_COUNTS + 2]
+        .detach()
+        .float()
+        > 1e-4
+    ).float()
+    prev_alive = (
+        state_vec[:, STATE_OFFSET_PUBLIC_COUNTS + 3 : STATE_OFFSET_PUBLIC_COUNTS + 4]
+        .detach()
+        .float()
+        > 1e-4
+    ).float()
+
+    both_alive = next_alive * prev_alive
+    only_next = next_alive * (1.0 - prev_alive)
+    only_prev = prev_alive * (1.0 - next_alive)
+
+    opp_logits = torch.stack(
+        [b_dist_logits[:, 0, :], b_dist_logits[:, 2, :]], dim=1
+    ).detach().float()
+    opp_cond = F.softmax(opp_logits, dim=1)
+
+    e_next = both_alive * opp_cond[:, 0, :] + only_next
+    e_prev = both_alive * opp_cond[:, 1, :] + only_prev
+    if partner_belief_gt is not None:
+        p_part = partner_belief_gt[:, :16].detach().float().clamp(min=0.0, max=1.0)
+    else:
+        p_part = torch.zeros_like(e_next)
+    b_dist_probs = torch.stack([e_next, p_part, e_prev], dim=1)
+
+    raw_bb = torch.sigmoid(b_bomb_logits.detach().float()).view(batch_size, 5, 3)
+    next_thr = raw_bb[:, :, 0] * next_alive
+    prev_thr = raw_bb[:, :, 2] * prev_alive
+    if partner_belief_gt is not None:
+        part_thr = partner_belief_gt[:, 16:21].detach().float().clamp(min=0.0, max=1.0)
+    else:
+        part_thr = raw_bb[:, :, 1]
+    b_bomb_probs = torch.stack([next_thr, part_thr, prev_thr], dim=2).reshape(batch_size, 15)
+    return b_dist_probs, b_bomb_probs
+
+
 class DanKSv5Net(nn.Module):
     """DanKS v5.0 strictly O(N) pure-neural Actor-Critic with Per-Action Belief Coupling."""
 
@@ -1330,6 +1549,11 @@ class DanKSv5Net(nn.Module):
         self.action_expander = GPUActionFeatureExpanderV5(
             action_dim=self.config.action_dim,
             use_per_action_belief=self.config.use_per_action_belief,
+            native_shared_4p=self.config.native_shared_4p,
+            use_native_action_synergy=(
+                self.config.native_shared_4p and self.config.use_partner_action_synergy
+            ),
+            partner_synergy_dim=self.config.partner_synergy_dim,
         )
         self.state_encoder = PublicStateEncoderV5(self.config)
         self.action_encoder = ActionEncoderV5(
@@ -1360,7 +1584,7 @@ class DanKSv5Net(nn.Module):
                 hidden_dim=self.config.partner_hidden_dim,
                 out_dim=self.config.d_model,
             )
-            if self.config.shared_partner_hand
+            if (self.config.shared_partner_hand and not self.config.native_shared_4p)
             else None
         )
         self.partner_synergy_encoder: PartnerSynergyResidualEncoderV5 | None = (
@@ -1369,7 +1593,11 @@ class DanKSv5Net(nn.Module):
                 hidden_dim=self.config.partner_synergy_hidden_dim,
                 out_dim=self.config.d_action,
             )
-            if (self.config.shared_partner_hand and self.config.use_partner_action_synergy)
+            if (
+                self.config.shared_partner_hand
+                and self.config.use_partner_action_synergy
+                and not self.config.native_shared_4p
+            )
             else None
         )
 
@@ -1499,7 +1727,11 @@ class DanKSv5Net(nn.Module):
         batch_size = int(state_vec.shape[0])
         total_n = int(flat_actions.shape[0])
 
-        h_s = self.state_encoder(state_vec, history_seq)
+        h_s = self.state_encoder(
+            state_vec,
+            history_seq,
+            partner_state=(partner_state if self.config.native_shared_4p else None),
+        )
 
         belief_dist_logits: Tensor | None = None
         belief_bomb_logits: Tensor | None = None
@@ -1512,7 +1744,11 @@ class DanKSv5Net(nn.Module):
             if return_belief:
                 belief_dist_logits, belief_bomb_logits = b_dist, b_bomb
             if batch_size > 0:
-                if self.config.use_partner_belief_override and partner_belief_gt is not None:
+                if self.config.native_shared_4p:
+                    b_dist_probs, b_bomb_probs = apply_native_2enemy_belief(
+                        state_vec, b_dist, b_bomb, partner_belief_gt
+                    )
+                elif self.config.use_partner_belief_override and partner_belief_gt is not None:
                     b_dist_probs, b_bomb_probs = apply_partner_belief_override(
                         b_dist, b_bomb, partner_belief_gt
                     )
@@ -1554,6 +1790,8 @@ class DanKSv5Net(nn.Module):
                 b_bomb_probs=b_bomb_probs,
                 seg_ids=seg_ids,
                 action_offsets=action_offsets,
+                partner_state=(partner_state if self.config.native_shared_4p else None),
+                action_synergy=(action_synergy if self.config.native_shared_4p else None),
             )
             kind_oh = flat_actions[:, ACTION_OFFSET_KIND_OH : ACTION_OFFSET_KIND_OH + ACTION_KIND_DIM]
             kind_idx = None if is_single else kind_oh.argmax(dim=-1)
@@ -1708,8 +1946,12 @@ def load_deploy_checkpoint(
     path: str | Path,
     *,
     map_location: str | torch.device = "cpu",
-) -> tuple[DanKSv5Net, dict[str, Any]]:
+) -> tuple[Any, dict[str, Any]]:
     payload = torch.load(Path(path), map_location=map_location, weights_only=True)
+    if payload.get("checkpoint_format") == "danks_v5_team_v2_deploy_v1":
+        from DanKS_v5.model.team_v2 import load_team_v2_checkpoint
+
+        return load_team_v2_checkpoint(path, map_location=map_location)
     if payload.get("checkpoint_format") != DEPLOY_CHECKPOINT_FORMAT:
         raise ValueError(f"Unsupported checkpoint_format: {payload.get('checkpoint_format')!r}")
     if payload.get("schema_version") != SCHEMA_VERSION:
@@ -1851,6 +2093,7 @@ __all__ = [
     "PublicValueHeadV5",
     "ResMLPBlock",
     "SingleStepAction",
+    "apply_native_2enemy_belief",
     "apply_partner_belief_override",
     "compute_belief_loss",
     "forbidden_deploy_prefixes",

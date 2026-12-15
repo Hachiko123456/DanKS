@@ -1733,6 +1733,26 @@ PYBIND11_MODULE(_danks_v5_cpp, m) {
             "Return a cloned FastTable with hidden hands deterministically redealt consistent with my_seat's public/private observation."
         )
         .def(
+            "redeal_two_enemies",
+            [](FastTable& self, int my_seat, uint64_t seed) {
+                check_range(my_seat, 0, 3, "my_seat");
+                self.redeal_two_enemies(static_cast<uint8_t>(my_seat), seed);
+            },
+            py::arg("my_seat"),
+            py::arg("seed"),
+            "Shared-hand CRN redeal: preserves BOTH my_seat and partner hands exactly, reshuffling ONLY the 2 enemies."
+        )
+        .def(
+            "sample_consistent_2enemy_world",
+            [](const FastTable& self, int my_seat, uint64_t seed) {
+                check_range(my_seat, 0, 3, "my_seat");
+                return self.sample_consistent_2enemy_world(static_cast<uint8_t>(my_seat), seed);
+            },
+            py::arg("my_seat"),
+            py::arg("seed"),
+            "Return a cloned FastTable preserving my_seat and partner hands exactly while deterministically reshuffling ONLY the 2 enemies."
+        )
+        .def(
             "reset_from_hands",
             [](FastTable& self,
                int level_idx,

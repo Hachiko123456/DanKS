@@ -52,11 +52,18 @@ def build_v5_onnx_semantic_metadata(
     is_shared = bool(
         model.config.shared_partner_hand or model.config.use_partner_belief_override
     )
+    is_team_v2 = hasattr(model, "side_tower") and hasattr(model, "base_net")
+    is_native_4p = bool(getattr(model.config, "native_shared_4p", False))
+    arch_ver = (
+        "v50_dual_shared_team_v2"
+        if is_team_v2
+        else ("v50_native_shared_4p" if is_native_4p else ("v50_dual_shared" if is_shared else "v50"))
+    )
     meta: dict[str, str] = {
         "model_family": "danks_v5_dual_shared" if is_shared else "danks_v5",
         "schema_version": str(SCHEMA_VERSION),
         "schema_sha256": str(SCHEMA_SHA256),
-        "arch_version": "v50_dual_shared" if is_shared else "v50",
+        "arch_version": arch_ver,
         "state_dim": str(STATE_DIM),
         "action_dim": str(ACTION_DIM),
         "history_len": str(HISTORY_LEN),
@@ -72,6 +79,7 @@ def build_v5_onnx_semantic_metadata(
         meta["shared_schema_version"] = str(SHARED_SCHEMA_VERSION)
         meta["shared_schema_sha256"] = str(SHARED_SCHEMA_SHA256)
         meta["shared_partner_hand"] = "true" if model.config.shared_partner_hand else "false"
+        meta["native_shared_4p"] = "true" if is_native_4p else "false"
         meta["use_partner_belief_override"] = (
             "true" if model.config.use_partner_belief_override else "false"
         )
@@ -152,8 +160,11 @@ def export_danks_v5_onnx(
     dst = Path(onnx_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
 
-    cpu_model = DanKSv5Net(model.config, deploy_only=True).to("cpu").eval()
-    cpu_model.load_state_dict(model.deploy_state_dict(), strict=True)
+    if hasattr(model, "clone_cpu_deploy"):
+        cpu_model = model.clone_cpu_deploy()
+    else:
+        cpu_model = DanKSv5Net(model.config, deploy_only=True).to("cpu").eval()
+        cpu_model.load_state_dict(model.deploy_state_dict(), strict=True)
     is_shared = bool(
         cpu_model.config.shared_partner_hand or cpu_model.config.use_partner_belief_override
     )
@@ -280,7 +291,9 @@ def export_danks_v5_onnx(
             max_vpub_diff = 0.0
             top1_ok = 0
             n_cases = 0
-            for case_n, valid_hist in ((1, 0), (2, 0), (8, 0), (30, 12), (120, 64), (256, 128)):
+            for case_idx, (case_n, valid_hist) in enumerate(
+                ((1, 0), (2, 0), (8, 0), (30, 12), (120, 64), (256, 128))
+            ):
                 s_np = np.zeros((1, STATE_DIM), dtype=np.float32)
                 s_np[0, :54] = rng.choice([0.0, 0.5, 1.0], size=54, p=[0.7, 0.25, 0.05]).astype(np.float32)
                 s_np[0, 108:162] = np.clip(1.0 - s_np[0, :54], 0.0, 1.0)
@@ -288,6 +301,13 @@ def export_danks_v5_onnx(
                 lvl_i = int(rng.integers(0, 13))
                 s_np[0, 490 + lvl_i] = 1.0
                 s_np[0, 461 + int(rng.integers(0, 5))] = 1.0
+                # Exercise both 4-player (both enemies alive) and 3-player endgame (one enemy finished)
+                if case_idx % 3 == 1:
+                    s_np[0, 466:470] = np.array([0.4, 0.5, 0.4, 0.0], dtype=np.float32)
+                elif case_idx % 3 == 2:
+                    s_np[0, 466:470] = np.array([0.4, 0.0, 0.4, 0.5], dtype=np.float32)
+                else:
+                    s_np[0, 466:470] = np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32)
 
                 h_np = np.zeros((1, HISTORY_LEN, HISTORY_DIM), dtype=np.float32)
                 if valid_hist > 0:

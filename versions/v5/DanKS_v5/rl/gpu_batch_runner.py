@@ -678,8 +678,28 @@ class GPUBatchRunnerV5:
             keys = set(model_or_sd.keys())
             has_ps = any(str(k).startswith("partner_state_encoder.") for k in keys)
             has_syn = any(str(k).startswith("partner_synergy_encoder.") for k in keys)
-            if has_ps != self.model_config.shared_partner_hand or has_syn != self.model_config.use_partner_action_synergy:
+            si_w = model_or_sd.get("state_encoder.state_in.weight")
+            is_native_4p = bool(
+                isinstance(si_w, Tensor)
+                and si_w.ndim == 2
+                and int(si_w.shape[1]) == (STATE_DIM + PARTNER_STATE_DIM)
+            )
+            if is_native_4p:
+                if not self.model_config.native_shared_4p:
+                    cfg_d = self.model_config.to_dict()
+                    cfg_d["shared_partner_hand"] = True
+                    cfg_d["native_shared_4p"] = True
+                    cfg_d["use_partner_belief_override"] = False
+                    cfg_d["use_partner_action_synergy"] = True
+                    return ModelConfig.from_dict(cfg_d)
+                return self.model_config
+            if (
+                has_ps != self.model_config.shared_partner_hand
+                or has_syn != self.model_config.use_partner_action_synergy
+                or self.model_config.native_shared_4p
+            ):
                 cfg_d = self.model_config.to_dict()
+                cfg_d["native_shared_4p"] = False
                 cfg_d["shared_partner_hand"] = bool(has_ps)
                 cfg_d["use_partner_action_synergy"] = bool(has_syn)
                 if not has_ps:
