@@ -816,3 +816,161 @@ def test_fp32_eval_per_game_determinism_across_batch_and_envs() -> None:
         finally:
             runner.close()
             pool.close()
+
+
+def test_frozen_backbone_zero_drift_and_partner_differential_lr() -> None:
+    """Verify Stage 1B: strict 0.000000 backbone+belief drift when frozen, and 60x differential partner LR."""
+    cpp = _require_cpp()
+    base_cfg = ModelConfig.compact()
+    sh_cfg_d = base_cfg.to_dict()
+    sh_cfg_d["shared_partner_hand"] = True
+    sh_cfg_d["use_partner_belief_override"] = False
+    sh_cfg_d["use_partner_action_synergy"] = True
+    sh_cfg = ModelConfig.from_dict(sh_cfg_d)
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    # Collect a real shared-hand rollout buffer once (reused for both Stage 1B regimes)
+    roll_model = DanKSv5Net(sh_cfg, deploy_only=False)
+    blind_opp = DanKSv5Net(base_cfg, deploy_only=True).eval()
+    pool = cpp.VectorizedEnvPool(num_envs=4, num_threads=2)
+    runner = GPUBatchRunnerV5(
+        model_config=sh_cfg,
+        initial_v5_slots={SLOT_V5_CURRENT: roll_model, SLOT_PFSP_0: blind_opp},
+        device="cpu",
+        max_batch=16,
+        max_actions_per_batch=8192,
+        amp_dtype="float32",
+    )
+    try:
+        specs = [
+            cpp.EpisodeSpec(
+                episode_id=i,
+                seed=800009000 + i,
+                partner_mode=1,
+                opponent_bucket=0,
+                record_seat_mask=0b0101,
+                team_shared_mask=0b01,
+                seat_slot_id=(SLOT_V5_CURRENT, SLOT_PFSP_0, SLOT_V5_CURRENT, SLOT_PFSP_0),
+                seat_temp=(0.7, 0.0, 0.7, 0.0),
+            )
+            for i in range(4)
+        ]
+        buf: CSRRolloutBuffer = runner.collect_rollout_batch(
+            pool, specs, oracle_model=roll_model, compute_gae=True
+        )["buffer"]
+    finally:
+        runner.close()
+        pool.close()
+
+    # Regime A: freeze_base_backbone=True + freeze_belief_head=True + partner_lr=3e-4 (test FP16 GradScaler on CUDA!)
+    m_frozen = DanKSv5Net(sh_cfg, deploy_only=False)
+    m_frozen.load_state_dict(roll_model.state_dict())
+    ref_frozen = DanKSv5Net(base_cfg, deploy_only=True).eval()
+    ref_frozen.load_state_dict(blind_opp.state_dict())
+
+    base_snap = [p.detach().cpu().clone() for p in m_frozen.base_actor_backbone_parameters()]
+    belief_snap = [p.detach().cpu().clone() for p in m_frozen.belief_parameters()]
+    ps_w0 = m_frozen.partner_state_encoder.out_proj.weight.detach().cpu().clone()  # type: ignore[union-attr]
+    syn_w0 = m_frozen.partner_synergy_encoder.out_proj.weight.detach().cpu().clone()  # type: ignore[union-attr]
+
+    cfg_a = PPOConfigV5(
+        actor_lr=0.0,
+        actor_lr_min=0.0,
+        partner_lr=3e-4,
+        partner_lr_min=7.5e-5,
+        freeze_base_backbone=True,
+        freeze_belief_head=True,
+        belief_lr=0.0,
+        belief_coef=0.0,
+        critic_lr=3e-4,
+        v_pub_lr=2e-4,
+        ppo_epochs=2,
+        clip_eps=0.15,
+        ent_coef=0.0005,
+        ref_kl_coef=0.005,
+        ref_kl_coef_end=0.005,
+        critic_warmup_updates=0,
+        critic_warmup_min_updates=0,
+        actor_lr_warmup_updates=2,
+        actor_lr_decay_updates=10,
+        max_action_tokens=4096,
+        max_steps_per_batch=64,
+        amp_dtype="float16" if dev == "cuda" else "float32",
+        rollout_temperature=0.7,
+    )
+    tr_a = PPOTrainerV5(m_frozen, config=cfg_a, ref_model=ref_frozen, device=dev)
+    tr_a.assert_optimizer_disjoint()
+
+    r1 = tr_a.update(buf)
+    r2 = tr_a.update(buf)
+    assert r1.is_finite and r2.is_finite
+    assert r1.actor_lr == 0.0 and r2.actor_lr == 0.0
+    assert r1.belief_loss == 0.0 and r2.belief_loss == 0.0
+    assert abs(r1.partner_lr - 1.5e-4) < 1e-8  # warmup step 1/2
+    assert abs(r2.partner_lr - 3.0e-4) < 1e-8  # warmup step 2/2
+
+    # STRICT 0.000000 drift across ALL base backbone and BeliefHead parameters!
+    for p0, p1 in zip(base_snap, m_frozen.base_actor_backbone_parameters()):
+        assert float((p1.detach().cpu() - p0).abs().max().item()) == 0.0
+    for p0, p1 in zip(belief_snap, m_frozen.belief_parameters()):
+        assert float((p1.detach().cpu() - p0).abs().max().item()) == 0.0
+
+    # Both partner residual adapters MUST move substantially!
+    ps_drift = float((m_frozen.partner_state_encoder.out_proj.weight.detach().cpu() - ps_w0).abs().max().item())  # type: ignore[union-attr]
+    syn_drift = float((m_frozen.partner_synergy_encoder.out_proj.weight.detach().cpu() - syn_w0).abs().max().item())  # type: ignore[union-attr]
+    assert ps_drift > 1e-5, f"partner_state_encoder did not wake up under frozen backbone: {ps_drift}"
+    assert syn_drift > 1e-5, f"partner_synergy_encoder did not wake up under frozen backbone: {syn_drift}"
+
+    # Regime B: freeze_belief_head=True + 60x differential LR (actor_lr=5e-6, partner_lr=3e-4)
+    m_diff = DanKSv5Net(sh_cfg, deploy_only=False)
+    m_diff.load_state_dict(roll_model.state_dict())
+    ref_diff = DanKSv5Net(base_cfg, deploy_only=True).eval()
+    ref_diff.load_state_dict(blind_opp.state_dict())
+
+    base_snap_b = [p.detach().cpu().clone() for p in m_diff.base_actor_backbone_parameters()]
+    belief_snap_b = [p.detach().cpu().clone() for p in m_diff.belief_parameters()]
+
+    cfg_b = PPOConfigV5(
+        actor_lr=5e-6,
+        actor_lr_min=2e-6,
+        partner_lr=3e-4,
+        partner_lr_min=7.5e-5,
+        freeze_base_backbone=False,
+        freeze_belief_head=True,
+        belief_lr=0.0,
+        belief_coef=0.0,
+        critic_lr=3e-4,
+        v_pub_lr=2e-4,
+        ppo_epochs=2,
+        clip_eps=0.15,
+        ent_coef=0.0005,
+        ref_kl_coef=0.02,
+        ref_kl_coef_end=0.02,
+        critic_warmup_updates=0,
+        critic_warmup_min_updates=0,
+        actor_lr_warmup_updates=2,
+        actor_lr_decay_updates=10,
+        max_action_tokens=4096,
+        max_steps_per_batch=64,
+        amp_dtype="float16" if dev == "cuda" else "float32",
+        rollout_temperature=0.7,
+    )
+    tr_b = PPOTrainerV5(m_diff, config=cfg_b, ref_model=ref_diff, device=dev)
+    tr_b.assert_optimizer_disjoint()
+
+    rb1 = tr_b.update(buf)
+    rb2 = tr_b.update(buf)
+    assert rb1.is_finite and rb2.is_finite
+    assert abs(rb1.actor_lr - 2.5e-6) < 1e-10 and abs(rb1.partner_lr - 1.5e-4) < 1e-8
+    assert abs(rb2.actor_lr - 5.0e-6) < 1e-10 and abs(rb2.partner_lr - 3.0e-4) < 1e-8
+    assert abs((rb2.partner_lr / rb2.actor_lr) - 60.0) < 1e-6
+
+    # BeliefHead strictly frozen (0.0 drift), base backbone gently moves (> 0)
+    for p0, p1 in zip(belief_snap_b, m_diff.belief_parameters()):
+        assert float((p1.detach().cpu() - p0).abs().max().item()) == 0.0
+    max_bb_move = max(
+        float((p1.detach().cpu() - p0).abs().max().item())
+        for p0, p1 in zip(base_snap_b, m_diff.base_actor_backbone_parameters())
+    )
+    assert 0.0 < max_bb_move < 1e-3, f"Unexpected base backbone drift in diff-LR regime: {max_bb_move}"
+

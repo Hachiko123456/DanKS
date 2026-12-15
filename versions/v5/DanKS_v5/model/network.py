@@ -1382,7 +1382,7 @@ class DanKSv5Net(nn.Module):
         )
         self.assert_oracle_disjoint()
 
-    def actor_backbone_parameters(self) -> list[nn.Parameter]:
+    def base_actor_backbone_parameters(self) -> list[nn.Parameter]:
         mods: list[nn.Module] = [
             self.state_encoder,
             self.action_encoder,
@@ -1391,6 +1391,13 @@ class DanKSv5Net(nn.Module):
         ]
         if self.belief_actor_proj is not None:
             mods.append(self.belief_actor_proj)
+        params: list[nn.Parameter] = []
+        for m in mods:
+            params.extend(m.parameters())
+        return params
+
+    def partner_adapter_parameters(self) -> list[nn.Parameter]:
+        mods: list[nn.Module] = []
         if self.partner_state_encoder is not None:
             mods.append(self.partner_state_encoder)
         if self.partner_synergy_encoder is not None:
@@ -1399,6 +1406,9 @@ class DanKSv5Net(nn.Module):
         for m in mods:
             params.extend(m.parameters())
         return params
+
+    def actor_backbone_parameters(self) -> list[nn.Parameter]:
+        return self.base_actor_backbone_parameters() + self.partner_adapter_parameters()
 
     def actor_parameters(self) -> list[nn.Parameter]:
         return self.actor_backbone_parameters()

@@ -358,6 +358,10 @@ class PPOConfigV5:
 
     # Four separate optimizers (actor backbone, BeliefHeadV5, V_pub, PrivilegedOracleCriticV5)
     actor_lr: float = 3.0e-5
+    partner_lr: float | None = None
+    partner_lr_min: float | None = None
+    freeze_base_backbone: bool = False
+    freeze_belief_head: bool = False
     belief_lr: float = 1.0e-4
     v_pub_lr: float = 2.0e-4
     critic_lr: float = 3.0e-4
@@ -429,10 +433,22 @@ class PPOConfigV5:
     minibatch_seed: int | None = None
 
     def __post_init__(self) -> None:
-        for name in ("actor_lr", "belief_lr", "v_pub_lr", "critic_lr", "adam_eps", "clip_eps", "max_grad_norm", "rollout_temperature", "early_stop_kl_multiplier", "adv_eps"):
+        for name in ("v_pub_lr", "critic_lr", "adam_eps", "clip_eps", "max_grad_norm", "rollout_temperature", "early_stop_kl_multiplier", "adv_eps"):
             val = float(getattr(self, name))
             if not (math.isfinite(val) and val > 0.0):
                 raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+        actor_lr_f = float(self.actor_lr)
+        if not (math.isfinite(actor_lr_f) and (actor_lr_f >= 0.0 if self.freeze_base_backbone else actor_lr_f > 0.0)):
+            raise ValueError(f"actor_lr must be finite and > 0 (or >= 0 when freeze_base_backbone=True), got {self.actor_lr!r}")
+        belief_lr_f = float(self.belief_lr)
+        if not (math.isfinite(belief_lr_f) and (belief_lr_f >= 0.0 if self.freeze_belief_head else belief_lr_f > 0.0)):
+            raise ValueError(f"belief_lr must be finite and > 0 (or >= 0 when freeze_belief_head=True), got {self.belief_lr!r}")
+        if self.partner_lr is not None and not (math.isfinite(self.partner_lr) and self.partner_lr > 0.0):
+            raise ValueError(f"partner_lr must be None or finite > 0, got {self.partner_lr!r}")
+        if self.partner_lr_min is not None:
+            p_max = float(self.partner_lr if self.partner_lr is not None else self.actor_lr)
+            if not (math.isfinite(self.partner_lr_min) and 0.0 <= self.partner_lr_min <= p_max):
+                raise ValueError(f"partner_lr_min must be None or finite in [0, partner_lr], got {self.partner_lr_min!r}")
         for name in (
             "weight_decay",
             "ent_coef",
@@ -607,6 +623,7 @@ class UpdateResultV5:
     num_decision_steps: int = 0
     num_wild_steps: int = 0
     actor_lr: float = 0.0
+    partner_lr: float = 0.0
     belief_lr: float = 0.0
     v_pub_lr: float = 0.0
     critic_lr: float = 0.0
@@ -672,16 +689,33 @@ class PPOTrainerV5:
         self._raw_model: DanKSv5Net = raw_model
 
         # Four strictly disjoint parameter partitions covering 100% of model.parameters()
-        self._actor_params: list[nn.Parameter] = raw_model.actor_backbone_parameters()
+        self._base_actor_params: list[nn.Parameter] = raw_model.base_actor_backbone_parameters()
+        self._partner_adapter_params: list[nn.Parameter] = raw_model.partner_adapter_parameters()
+        self._actor_params: list[nn.Parameter] = self._base_actor_params + self._partner_adapter_params
         self._belief_params: list[nn.Parameter] = raw_model.belief_parameters()
         self._v_pub_params: list[nn.Parameter] = raw_model.v_pub_parameters()
         self._critic_params: list[nn.Parameter] = raw_model.oracle_critic_parameters()
 
-        self._actor_base_lr: float = float(self.config.actor_lr)
-        self._belief_base_lr: float = float(self.config.belief_lr)
+        if self.config.freeze_base_backbone and not self._partner_adapter_params:
+            raise ValueError(
+                "freeze_base_backbone=True requires a shared-hand model with partner_adapter_parameters()."
+            )
+
+        self._actor_base_lr: float = 0.0 if self.config.freeze_base_backbone else float(self.config.actor_lr)
+        self._partner_base_lr: float = float(
+            self.config.partner_lr if self.config.partner_lr is not None else self.config.actor_lr
+        )
+        self._belief_base_lr: float = 0.0 if self.config.freeze_belief_head else float(self.config.belief_lr)
         self._v_pub_base_lr: float = float(self.config.v_pub_lr)
         self._critic_base_lr: float = float(self.config.critic_lr)
         self._lr_scale: float = 1.0
+
+        if self.config.freeze_base_backbone:
+            for p in self._base_actor_params:
+                p.requires_grad_(False)
+        if self.config.freeze_belief_head:
+            for p in self._belief_params:
+                p.requires_grad_(False)
 
         self._adamw_supports_fused: bool = _adamw_supports_fused()
         if self.config.use_fused_adamw is None:
@@ -698,13 +732,38 @@ class PPOTrainerV5:
             {"fused": True} if self._use_fused_adamw else {}
         )
 
-        self.actor_optimizer = torch.optim.AdamW(
-            _split_weight_decay_groups(
+        if self._partner_adapter_params and (
+            self.config.partner_lr is not None or self.config.freeze_base_backbone
+        ):
+            backbone_groups = _split_weight_decay_groups(
+                self._base_actor_params,
+                lr=self._actor_base_lr,
+                weight_decay=0.0 if self.config.freeze_base_backbone else float(self.config.weight_decay),
+                name_prefix="actor_backbone",
+            )
+            for g in backbone_groups:
+                g["group_role"] = "backbone"
+            partner_groups = _split_weight_decay_groups(
+                self._partner_adapter_params,
+                lr=self._partner_base_lr,
+                weight_decay=float(self.config.weight_decay),
+                name_prefix="partner_adapter",
+            )
+            for g in partner_groups:
+                g["group_role"] = "partner"
+            actor_param_groups = backbone_groups + partner_groups
+        else:
+            actor_param_groups = _split_weight_decay_groups(
                 self._actor_params,
                 lr=self._actor_base_lr,
                 weight_decay=float(self.config.weight_decay),
                 name_prefix="actor_backbone",
-            ),
+            )
+            for g in actor_param_groups:
+                g["group_role"] = "backbone"
+
+        self.actor_optimizer = torch.optim.AdamW(
+            actor_param_groups,
             lr=self._actor_base_lr,
             weight_decay=float(self.config.weight_decay),
             eps=float(self.config.adam_eps),
@@ -850,6 +909,13 @@ class PPOTrainerV5:
     @property
     def current_actor_lr(self) -> float:
         return float(self.actor_optimizer.param_groups[0]["lr"])
+
+    @property
+    def current_partner_lr(self) -> float:
+        for g in self.actor_optimizer.param_groups:
+            if g.get("group_role") == "partner":
+                return float(g["lr"])
+        return self.current_actor_lr
 
     @property
     def current_belief_lr(self) -> float:
@@ -998,27 +1064,35 @@ class PPOTrainerV5:
     def _apply_actor_lr_for_unfrozen_step(self) -> float:
         ramp_updates = int(self.config.actor_lr_warmup_updates)
         u = int(self.actor_updates_since_unfreeze)
-        if ramp_updates > 0 and u < ramp_updates:
-            ramp_factor = min(1.0, (u + 1) / float(ramp_updates))
-            target_lr = self._actor_base_lr * ramp_factor
-            for group in self.actor_optimizer.param_groups:
-                group["lr"] = target_lr
-            return target_lr
-        if self.actor_scheduler is None:
-            decay_updates = int(self.config.actor_lr_decay_updates)
-            if self.config.actor_lr_min is not None and decay_updates > 0:
-                lr_max = self._actor_base_lr
-                lr_min = float(self.config.actor_lr_min) * self._lr_scale
+        decay_updates = int(self.config.actor_lr_decay_updates)
+
+        def _sched(base_lr: float, min_lr: float | None) -> float:
+            if base_lr <= 0.0:
+                return 0.0
+            if ramp_updates > 0 and u < ramp_updates:
+                return base_lr * min(1.0, (u + 1) / float(ramp_updates))
+            if self.actor_scheduler is None and min_lr is not None and decay_updates > 0:
+                lr_min_s = float(min_lr) * self._lr_scale
                 decay_pos = max(0, u - ramp_updates)
                 progress = min(1.0, float(decay_pos) / float(decay_updates))
-                target_lr = lr_min + 0.5 * (1.0 + math.cos(math.pi * progress)) * (
-                    lr_max - lr_min
+                return lr_min_s + 0.5 * (1.0 + math.cos(math.pi * progress)) * (base_lr - lr_min_s)
+            return base_lr
+
+        if (ramp_updates > 0 and u < ramp_updates) or self.actor_scheduler is None:
+            bb_lr = 0.0 if self.config.freeze_base_backbone else _sched(self._actor_base_lr, self.config.actor_lr_min)
+            p_min = self.config.partner_lr_min
+            if p_min is None and self.config.actor_lr_min is not None and float(self.config.actor_lr) > 0.0:
+                p_cfg_base = float(
+                    self.config.partner_lr if self.config.partner_lr is not None else self.config.actor_lr
                 )
-            else:
-                target_lr = self._actor_base_lr
+                p_min = p_cfg_base * (float(self.config.actor_lr_min) / float(self.config.actor_lr))
+            pt_lr = _sched(self._partner_base_lr, p_min)
             for group in self.actor_optimizer.param_groups:
-                group["lr"] = target_lr
-            return target_lr
+                if group.get("group_role") == "partner":
+                    group["lr"] = pt_lr
+                else:
+                    group["lr"] = bb_lr
+            return bb_lr
         return self.current_actor_lr
 
     def _eval_probe_on_model(
@@ -1531,7 +1605,10 @@ class PPOTrainerV5:
             self.v_pub_optimizer.state.clear()
             self.critic_optimizer.state.clear()
             self._lr_scale *= lr_scale
-            self._actor_base_lr = float(self.config.actor_lr) * self._lr_scale
+            self._actor_base_lr = 0.0 if self.config.freeze_base_backbone else float(self.config.actor_lr) * self._lr_scale
+            self._partner_base_lr = float(
+                self.config.partner_lr if self.config.partner_lr is not None else self.config.actor_lr
+            ) * self._lr_scale
             self.last_probe_argmax = None
             self._last_probe_step = None
             self.watchdog.last_probe_argmax = None
@@ -1569,7 +1646,7 @@ class PPOTrainerV5:
             elif (
                 not self.in_critic_warmup
                 and self.actor_scheduler is None
-                and self.config.actor_lr_min is not None
+                and (self.config.actor_lr_min is not None or self.config.partner_lr_min is not None)
                 and int(self.config.actor_lr_decay_updates) > 0
             ):
                 self._apply_actor_lr_for_unfrozen_step()
@@ -1594,7 +1671,10 @@ class PPOTrainerV5:
             if self.actor_scheduler is not None:
                 _scale_scheduler_lrs(self.actor_scheduler, lr_scale)
             self._lr_scale *= lr_scale
-            self._actor_base_lr = float(self.config.actor_lr) * self._lr_scale
+            self._actor_base_lr = 0.0 if self.config.freeze_base_backbone else float(self.config.actor_lr) * self._lr_scale
+            self._partner_base_lr = float(
+                self.config.partner_lr if self.config.partner_lr is not None else self.config.actor_lr
+            ) * self._lr_scale
             self.last_probe_argmax = None
             self._last_probe_step = None
             self.watchdog.last_probe_argmax = None
@@ -1752,6 +1832,7 @@ class PPOTrainerV5:
             self._apply_actor_lr_for_unfrozen_step()
 
         used_actor_lr = self.current_actor_lr
+        used_partner_lr = self.current_partner_lr
         used_belief_lr = self.current_belief_lr
         used_v_pub_lr = self.current_v_pub_lr
         used_critic_lr = self.current_critic_lr
@@ -2237,7 +2318,7 @@ class PPOTrainerV5:
                             actor_active = True
 
                         # Conserved 3x16 + 15 BeliefHeadV5 supervised loss (separate belief_optimizer!)
-                        if self.config.belief_coef > 0.0:
+                        if self.config.belief_coef > 0.0 and not self.config.freeze_belief_head:
                             assert b_dist_logits is not None and b_bomb_logits is not None
                             layer2_finite = (
                                 layer2_finite
@@ -2920,6 +3001,7 @@ class PPOTrainerV5:
             num_decision_steps=total_buf_decisions,
             num_wild_steps=total_buf_wild,
             actor_lr=used_actor_lr,
+            partner_lr=used_partner_lr,
             belief_lr=used_belief_lr,
             v_pub_lr=used_v_pub_lr,
             critic_lr=used_critic_lr,
@@ -3152,6 +3234,7 @@ class PPOTrainerV5:
             ),
             "actor_updates_since_unfreeze": int(self.actor_updates_since_unfreeze),
             "actor_base_lr": float(self._actor_base_lr),
+            "partner_base_lr": float(self._partner_base_lr),
             "belief_base_lr": float(self._belief_base_lr),
             "v_pub_base_lr": float(self._v_pub_base_lr),
             "critic_base_lr": float(self._critic_base_lr),
@@ -3223,7 +3306,16 @@ class PPOTrainerV5:
         self.actor_updates_since_unfreeze = int(state.get("actor_updates_since_unfreeze", 0))
         self._lr_scale = float(state.get("lr_scale", 1.0))
         self._actor_base_lr = float(
-            state.get("actor_base_lr", float(self.config.actor_lr) * self._lr_scale)
+            state.get(
+                "actor_base_lr",
+                0.0 if self.config.freeze_base_backbone else float(self.config.actor_lr) * self._lr_scale,
+            )
+        )
+        self._partner_base_lr = float(
+            state.get(
+                "partner_base_lr",
+                float(self.config.partner_lr if self.config.partner_lr is not None else self.config.actor_lr) * self._lr_scale,
+            )
         )
         self._belief_base_lr = float(state.get("belief_base_lr", float(self.config.belief_lr)))
         self._v_pub_base_lr = float(state.get("v_pub_base_lr", float(self.config.v_pub_lr)))

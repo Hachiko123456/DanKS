@@ -325,9 +325,14 @@ def main(argv: list[str] | None = None) -> int:
 
     parser.add_argument("--actor-lr", type=float, default=2.0e-5)
     parser.add_argument("--actor-lr-min", type=float, default=6.0e-6)
+    parser.add_argument("--partner-lr", type=float, default=None, help="Differential LR for partner residual branches (defaults to --actor-lr)")
+    parser.add_argument("--partner-lr-min", type=float, default=None, help="Cosine min LR for partner residual branches")
+    parser.add_argument("--freeze-base-backbone", action="store_true", help="Freeze all 20.55M base u0080 backbone params (train ONLY 342k partner residual branches + critic)")
+    parser.add_argument("--freeze-belief-head", action="store_true", help="Freeze BeliefHeadV5 weights to prevent belief OOD drift")
     parser.add_argument("--critic-lr", type=float, default=3.0e-4)
     parser.add_argument("--belief-lr", type=float, default=1.0e-4)
     parser.add_argument("--ppo-epochs", type=int, default=3)
+    parser.add_argument("--clip-eps", type=float, default=0.15)
     parser.add_argument("--rollout-temp", type=float, default=0.70)
     parser.add_argument("--opp-temp", type=float, default=0.20)
     parser.add_argument("--ref-kl-coef", type=float, default=0.015)
@@ -448,12 +453,17 @@ def main(argv: list[str] | None = None) -> int:
 
     max_tok, max_steps = resolve_ppo_batch_budget(device)
     ppo_cfg = PPOConfigV5(
-        actor_lr=args.actor_lr,
-        actor_lr_min=args.actor_lr_min,
+        actor_lr=0.0 if args.freeze_base_backbone else args.actor_lr,
+        actor_lr_min=0.0 if args.freeze_base_backbone else args.actor_lr_min,
+        partner_lr=args.partner_lr,
+        partner_lr_min=args.partner_lr_min,
+        freeze_base_backbone=bool(args.freeze_base_backbone),
+        freeze_belief_head=bool(args.freeze_belief_head),
         actor_lr_decay_updates=max(1, args.actor_updates),
         critic_lr=args.critic_lr,
-        belief_lr=args.belief_lr,
+        belief_lr=0.0 if args.freeze_belief_head else args.belief_lr,
         ppo_epochs=args.ppo_epochs,
+        clip_eps=args.clip_eps,
         critic_warmup_updates=args.warmup_updates,
         critic_warmup_min_updates=args.warmup_updates,
         critic_warmup_strict=False,
@@ -462,7 +472,7 @@ def main(argv: list[str] | None = None) -> int:
         ref_kl_decay_updates=args.ref_kl_decay_updates,
         ref_kl_ema_tau=args.ref_kl_ema_tau,
         ent_coef=args.ent_coef,
-        belief_coef=args.belief_coef,
+        belief_coef=0.0 if args.freeze_belief_head else args.belief_coef,
         rollout_temperature=args.rollout_temp,
         max_action_tokens=max_tok,
         max_steps_per_batch=max_steps,
@@ -505,9 +515,35 @@ def main(argv: list[str] | None = None) -> int:
     best_deploy_path = args.out_dir / "best_deploy.pt"
 
     p_counts = model.parameter_counts()
+    init_base_sd = {
+        k: v.detach().cpu().clone()
+        for k, v in anchor_model.state_dict().items()
+        if not k.startswith("v_pub_head.")
+    }
+
+    def _adapter_and_drift_stats() -> tuple[float, float, float]:
+        ps_rms = 0.0
+        syn_rms = 0.0
+        if model.partner_state_encoder is not None:
+            w = model.partner_state_encoder.out_proj.weight.detach().float()
+            ps_rms = float(w.pow(2).mean().sqrt().item())
+        if model.partner_synergy_encoder is not None:
+            w = model.partner_synergy_encoder.out_proj.weight.detach().float()
+            syn_rms = float(w.pow(2).mean().sqrt().item())
+        max_drift = 0.0
+        cur_sd = model.state_dict()
+        for k, v0 in init_base_sd.items():
+            if k in cur_sd:
+                d = float((cur_sd[k].detach().cpu() - v0).abs().max().item())
+                if d > max_drift:
+                    max_drift = d
+        return ps_rms, syn_rms, max_drift
+
     print(
         f"[TRAIN START] arm={args.arm} device={device} deploy_params={p_counts['deploy_total']:,} "
         f"(partner_state={p_counts['partner_state_encoder']:,}, partner_syn={p_counts['partner_synergy_encoder']:,}) "
+        f"freeze_bb={bool(args.freeze_base_backbone)} freeze_bel={bool(args.freeze_belief_head)} "
+        f"actor_lr={ppo_cfg.actor_lr:.1e} partner_lr={trainer._partner_base_lr:.1e} "
         f"updates={args.warmup_updates}w+{args.actor_updates}a x {args.games_per_update}g",
         flush=True,
     )
@@ -554,6 +590,7 @@ def main(argv: list[str] | None = None) -> int:
             wall_s = time.perf_counter() - t_u0
 
             au = int(trainer.actor_updates_since_unfreeze)
+            ps_rms, syn_rms, bb_drift = _adapter_and_drift_stats()
             row = {
                 "update_step": upd,
                 "actor_update": au,
@@ -571,6 +608,10 @@ def main(argv: list[str] | None = None) -> int:
                 "ref_kl_coef": round(float(res.ref_kl_coef_used), 5),
                 "norm_entropy": round(float(res.norm_entropy), 4),
                 "actor_lr": float(res.actor_lr),
+                "partner_lr": float(res.partner_lr),
+                "partner_state_rms": round(ps_rms, 6),
+                "partner_syn_rms": round(syn_rms, 6),
+                "backbone_max_drift": round(bb_drift, 6),
                 "collect_s": round(collect_s, 2),
                 "update_s": round(update_s, 2),
                 "wall_s": round(wall_s, 2),
@@ -583,7 +624,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"[UPD {upd:04d} au={au:03d} @ {games_completed}g] warm={res.in_critic_warmup} "
                 f"pol={res.policy_loss:+.4f} crit={res.critic_loss:.4f}(ev={res.oracle_ev:.3f}) "
                 f"bel={res.belief_loss:.4f} akl={res.approx_kl:.4f} rkl={res.ref_kl:.4f} "
-                f"ent={res.norm_entropy:.3f} wall={wall_s:.1f}s (c={collect_s:.1f}s u={update_s:.1f}s)",
+                f"ent={res.norm_entropy:.3f} p_rms=({ps_rms:.4f},{syn_rms:.4f}) bb_d={bb_drift:.5f} "
+                f"wall={wall_s:.1f}s (c={collect_s:.1f}s u={update_s:.1f}s)",
                 flush=True,
             )
 
@@ -638,6 +680,9 @@ def main(argv: list[str] | None = None) -> int:
                 ev_res["actor_update"] = au
                 ev_res["games_completed"] = games_completed
                 ev_res["eval_s"] = round(time.perf_counter() - t_e0, 2)
+                ev_res["partner_state_rms"] = round(ps_rms, 6)
+                ev_res["partner_syn_rms"] = round(syn_rms, 6)
+                ev_res["backbone_max_drift"] = round(bb_drift, 6)
                 eval_history.append(ev_res)
                 ev_mean = float(ev_res["ev"]["mean"])
                 ci = ev_res["ev"]["ci95"]
