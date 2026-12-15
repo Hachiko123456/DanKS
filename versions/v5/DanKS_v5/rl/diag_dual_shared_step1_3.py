@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -59,6 +60,33 @@ from DanKS_v5.rl.pareto_gate import make_deals_v5
 
 DEFAULT_U0080_CKPT = _REPO_ROOT / "runs/v51_step3_kaggle_out/out/dual_50k_s1/deploy_actor_u0080.pt"
 DEFAULT_V46_CKPT = _REPO_ROOT / "runs/v46_cf_pi_eval/v46_r2_iter03_best_cand.pt"
+EXPECTED_U0080_SHA256 = "c1c0f2fc9d7f8f831dfb69e7f2954b538974fdabfd370cab4166d63b70d5b760"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_checkpoint_sha256(
+    path: Path,
+    expected_sha256: str | None,
+    *,
+    label: str = "checkpoint",
+) -> str:
+    """Verify file existence and optional full SHA-256 digest; fail closed on mismatch."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Required {label} not found: {path}")
+    actual = sha256_file(path)
+    exp = (expected_sha256 or "").strip().lower()
+    if exp and actual.lower() != exp:
+        raise RuntimeError(
+            f"{label} SHA-256 mismatch for {path}: expected {exp}, got {actual}"
+        )
+    return actual
 
 
 def _ci_stats(vals: np.ndarray) -> dict[str, Any]:
@@ -76,16 +104,41 @@ def _ci_stats(vals: np.ndarray) -> dict[str, Any]:
 
 
 def compute_coop_defect_metrics(packed: dict[str, np.ndarray] | None, summaries: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute 4 cooperation defect metrics + full rank distribution from passive/active shared rollout."""
+    """Compute 4 cooperation defect metrics + full rank distribution + per-game digest."""
     g_hist: Counter[int] = Counter()
     deal_g_map: dict[int, list[float]] = {}
-    for s in summaries:
+    ordered_summaries = sorted(summaries, key=lambda item: int(item["episode_id"]))
+    per_game_records: list[dict[str, Any]] = []
+    per_game_g: list[int] = []
+    digest_h = hashlib.sha256()
+    for s in ordered_summaries:
+        ep_id = int(s["episode_id"])
         g0 = int(s["bean_mult"][0])
+        seat_shift = int(s["seat_shift"])
+        steps = int(s["steps"])
+        dec_steps = int(s["decision_steps"])
+        finish_order = [int(x) for x in s["finish_order"]]
+        seed_val = int(s["seed"])
         g_hist[g0] += 1
-        d_idx = int(s["episode_id"]) // 2
+        d_idx = ep_id // 2
         deal_g_map.setdefault(d_idx, []).append(float(g0))
+        per_game_g.append(g0)
+        rec = {
+            "episode_id": ep_id,
+            "deal_idx": d_idx,
+            "seed": seed_val,
+            "seat_shift": seat_shift,
+            "g0": g0,
+            "finish_order": finish_order,
+            "steps": steps,
+            "decision_steps": dec_steps,
+        }
+        per_game_records.append(rec)
+        digest_h.update(
+            f"{ep_id}|{seed_val}|{seat_shift}|{g0}|{finish_order}|{steps}|{dec_steps}\n".encode("ascii")
+        )
 
-    n_games = len(summaries)
+    n_games = len(ordered_summaries)
     n_deals = len(deal_g_map)
     deal_means = np.array([np.mean(deal_g_map[k]) for k in sorted(deal_g_map.keys())], dtype=np.float64)
     team_first = g_hist[4] + g_hist[2] + g_hist[1]
@@ -103,6 +156,9 @@ def compute_coop_defect_metrics(packed: dict[str, np.ndarray] | None, summaries:
         "opp_first_dl_pct": round(100.0 * g_hist[-4] / max(1, opp_first), 2),
         "g_hist": {str(k): int(g_hist[k]) for k in (-4, -2, -1, 1, 2, 4)},
         "deal_g_means": deal_means,
+        "per_game_g": per_game_g,
+        "per_game_digest_sha256": digest_h.hexdigest(),
+        "per_game_records": per_game_records,
     }
 
     if packed is None or "action_synergy" not in packed:
@@ -235,16 +291,24 @@ def main(argv: list[str] | None = None) -> int:
         description="Steps 1-3 Zero-Training Defect Diagnostic & Full-Game Partner-Belief Probe (615M Dev)."
     )
     parser.add_argument("--u0080-ckpt", type=Path, default=DEFAULT_U0080_CKPT)
+    parser.add_argument("--expected-u0080-sha256", type=str, default=EXPECTED_U0080_SHA256)
+    parser.add_argument("--allow-non-u0080", action="store_true")
     parser.add_argument("--v46-ckpt", type=Path, default=DEFAULT_V46_CKPT)
     parser.add_argument("--seed-base", type=int, default=615_000_000)
     parser.add_argument("--n-deals", type=int, default=400)
     parser.add_argument("--num-envs", type=int, default=64)
     parser.add_argument("--num-threads", type=int, default=4)
     parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--amp-dtype", type=str, default="float32")
     parser.add_argument("--out-json", type=Path, default=None)
     args = parser.parse_args(argv)
 
     t0 = time.perf_counter()
+    u0080_sha = verify_checkpoint_sha256(
+        args.u0080_ckpt,
+        None if args.allow_non_u0080 else args.expected_u0080_sha256,
+        label="u0080 checkpoint",
+    )
     cpp = native_bridge.require_native_module()
     device = torch.device("cuda" if (args.device == "auto" and torch.cuda.is_available()) else args.device)
 
@@ -274,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
         max_batch=128,
         max_actions_per_batch=32768,
         enable_shared_hand=True,
+        amp_dtype=args.amp_dtype,
+        allow_tf32=False,
     )
 
     try:
@@ -329,12 +395,16 @@ def main(argv: list[str] | None = None) -> int:
     diff_v46 = ovr_vs_v46["deal_g_means"] - blind_vs_v46["deal_g_means"]
 
     def _strip(d: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in d.items() if k != "deal_g_means"}
+        return {k: v for k, v in d.items() if k not in ("deal_g_means", "per_game_records")}
 
     report = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "seed_base": args.seed_base,
         "n_deals": args.n_deals,
+        "u0080_ckpt": str(args.u0080_ckpt),
+        "u0080_sha256": u0080_sha,
+        "eval_amp_dtype": args.amp_dtype,
+        "eval_allow_tf32": False,
         "elapsed_s": round(time.perf_counter() - t0, 2),
         "blind_vs_u0080": _strip(blind_vs_u0080),
         "oracle_belief_vs_u0080": _strip(ovr_vs_u0080),

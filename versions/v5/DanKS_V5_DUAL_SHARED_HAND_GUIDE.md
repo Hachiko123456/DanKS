@@ -9,7 +9,7 @@
 
 总部署参数约 **`20.89M`**（比原版 `20.55M` 仅增 `~0.34M`，CPU FP32 单文件 ONNX 约 **`84 MB`**）：
 
-1. **原 `606d` 公开状态与 `BeliefHead (3×16+15)` 参数布局完全保留**：杜绝 `unseen` 语义变动引发的 OOD 分布偏移，支持从冻结 `v51-dual-u0080`（或 `A100`）**无损热启**（关闭信念覆写时 Step 0 与原版 `max|Δlogit| < 1e-6`）。
+1. **原 `606d` 公开状态与 `BeliefHead (3×16+15)` 参数布局完全保留**：杜绝 `unseen` 语义变动引发的 OOD 分布偏移，强制以冻结 `v51-dual-u0080`（完整 SHA-256 `c1c0f2fc9d7f8f831dfb69e7f2954b538974fdabfd370cab4166d63b70d5b760`，**禁止静默回退 A100**）**无损热启**（关闭信念覆写时 Step 0 与原版 `max|Δlogit| < 1e-6`）。
 2. **状态侧队友编码零残差分支（`132d -> d_model=512`）**：
    - `[0:54]` 队友自然手牌 + `[54:108]` 队友级牌对齐手牌；
    - `[108:120]` 队友 12 维结构画像（轮次、孤单牌、自然顺、三带二、总炸数、最大炸等级、开局牌力、王数、级牌数、1 手走完标志、2 手走完标志）；
@@ -38,9 +38,16 @@
 ```
 
 ### Step 5：小规模双臂受控训练（Kaggle T4×2 并行 / 本地单卡）
-- **Kaggle T4×2 一键启动**（同时跑 `shared_full` on GPU 0 + `blind_control` on GPU 1 + 615M 配对评测 + ONNX 导出）：
+- **精度纪律**：训练 rollout 继续使用硬件 AMP（保持吞吐）；所有开发集监控评测与独立验收统一切换至 **`FP32` 并关闭 `TF32`**（消除 Ampere+/BF16 动态合批 `0.0625` ULP 翻转 greedy argmax 的非确定性），评测结束后立即恢复原训练 AMP/TF32 配置。
+- **种子域 4 段零重叠隔离**（严禁触碰普通单/双排的 `630M` 及已归档的 `700M`）：
+  - `615_000_000` 起 300 副（`dev_select`）：训练过程周期监控与 `best_deploy.pt` 选优；
+  - `615_100_000` 起 1,000 副（`dev_val`）：首轮配对效果验证（与选优 0% 重叠）；
+  - `640_000_000` 起（`shared_final_locked`）：互知底牌专用封存一次性终验；
+  - `810_000_000+`（`smoke`）：本地工程冒烟。
+- **对照组口径（`ΔG_shared_pkg`）**：首轮 `Shared − Control`（`paired_delta_shared_pkg_minus_control`）严格定义为**明牌完整方案相对等预算普通续训的综合增益**（含共享手牌信息 + 新增 341,992 参数残差结构 + 16 维人工协同特征 + 训练随机性）；若首轮显著正向，二期再补同架构置盲输入对照拆分纯信息贡献。
+- **Kaggle T4×2 一键启动**（同时跑 `shared_full` on GPU 0 + `blind_control` on GPU 1 + `dev_val (615_100_000)` 零重叠配对验证 + ONNX 导出）：
   - 脚本：[kaggle_dual_shared_t4x2.py](kaggle/kaggle_dual_shared_t4x2.py)
-  - 元数据：[kernel-metadata.json](kaggle/kernel-metadata.json)
+  - 元数据：[kernel-metadata.json](kaggle/kernel-metadata.json)（挂载 `hachiko123/danks-v51-step2-payload` 与 `hachiko123/danks-v51-step3-dual-50k-solo-20k`，强校验 `u0080` 完整 SHA-256）
   - 推送命令：`kaggle kernels push -p versions/v5/kaggle`
   - 默认预算：`4 预热 + 40 Actor 更新 ≈ 2.25 万局`（T4×2 双臂并行约 **48 分钟**）；若方向验证通过，改环境变量 `DUAL_SHARED_ACTOR_UPDS=100` 放大至 `5.3 万局`（~1.8 小时），二期再开启 `DUAL_SHARED_PFSP_PROB=0.35` 冲上限。
 
@@ -51,11 +58,12 @@
   --games-per-update 512 --warmup-updates 4 --actor-updates 40 --save-full-state
 ```
 
-### Step 6：独立新发牌验收（630M 封存域一次性锁）+ ONNX 200 态核验
+### Step 6：互知底牌专用独立终验（`640M shared_final_locked` 一次性锁）+ ONNX 200 态核验
+- 严格门禁：缺少规定盲排对照（`--control`）或任一第三方护栏权重（`V4.6 / HCO-Avg / FableDan`）时**严禁输出 `PROMOTE`**（在 `shared_final_locked` 模式下更会在消费一次性锁前直接拒跑）。
 ```powershell
 .\.venv_cuda\Scripts\python.exe versions\v5\DanKS_v5\rl\eval_dual_shared_acceptance.py `
   --candidate <best_shared.pt> --control <best_control.pt> `
-  --split final_locked --n-deals 2000 --guardrail-deals 2000 `
+  --split shared_final_locked --n-deals 2000 --guardrail-deals 2000 `
   --lock-file <lock.json> --out-json <final_report.json> `
   --export-onnx <danks_v5_dual_shared.onnx>
 ```

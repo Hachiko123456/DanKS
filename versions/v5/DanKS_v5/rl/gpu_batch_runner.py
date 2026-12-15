@@ -33,7 +33,8 @@ Architecture & Zero-Race Guarantees:
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 import time
 from typing import Any, Literal
@@ -951,6 +952,45 @@ class GPUBatchRunnerV5:
         dt_ms = (time.perf_counter() - t0) * 1000.0
         self._weight_updates += 1
         self._last_weight_update_ms = dt_ms
+
+    @contextmanager
+    def precision_context(
+        self,
+        *,
+        amp_dtype: torch.dtype | str | None = "float32",
+        allow_tf32: bool = False,
+    ) -> Iterator[GPUBatchRunnerV5]:
+        """Temporarily override AMP/TF32 inference precision (e.g. deterministic FP32 eval) and restore on exit."""
+        if self._closed:
+            raise RuntimeError("GPUBatchRunnerV5 is closed")
+        prev_amp_dtype = self.amp_dtype
+        prev_amp_enabled = self.amp_enabled
+        prev_allow_tf32 = self.allow_tf32
+        prev_matmul_tf32 = (
+            bool(torch.backends.cuda.matmul.allow_tf32) if self._is_cuda else None
+        )
+        prev_cudnn_tf32 = (
+            bool(torch.backends.cudnn.allow_tf32) if self._is_cuda else None
+        )
+        try:
+            self.amp_dtype, self.amp_enabled = _resolve_amp_dtype(self.device, amp_dtype)
+            self.allow_tf32 = bool(allow_tf32)
+            if self._is_cuda:
+                eff_tf32 = bool(self.allow_tf32 and self.amp_enabled)
+                torch.backends.cuda.matmul.allow_tf32 = eff_tf32
+                torch.backends.cudnn.allow_tf32 = eff_tf32
+            yield self
+        finally:
+            self.amp_dtype = prev_amp_dtype
+            self.amp_enabled = prev_amp_enabled
+            self.allow_tf32 = prev_allow_tf32
+            if (
+                self._is_cuda
+                and prev_matmul_tf32 is not None
+                and prev_cudnn_tf32 is not None
+            ):
+                torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+                torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
 
     @torch.inference_mode()
     def run_pool(

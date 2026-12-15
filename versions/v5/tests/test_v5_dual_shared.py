@@ -421,3 +421,398 @@ def test_shared_onnx_export_if_available() -> None:
             assert info["semantic_metadata"]["shared_schema_sha256"] == SHARED_SCHEMA_SHA256
             assert info["parity"]["top1_match_rate"] == 1.0
             assert info["parity"]["max_logit_diff"] < 1e-4
+
+
+def _make_paired_isolation_deals(fixed_seat: int) -> tuple[np.ndarray, np.ndarray]:
+    """Build two valid 108-card deals where `fixed_seat` has the exact same 27 cards while the other 3 seats swap cards."""
+    deck = np.repeat(np.arange(54, dtype=np.uint8), 2)
+    rng = np.random.default_rng(20261215 + fixed_seat)
+    perm = rng.permutation(108)
+    dealt_a = deck[perm].reshape(4, 27).copy()
+    dealt_b = dealt_a.copy()
+    other_seats = [s for s in range(4) if s != fixed_seat]
+    # Rotate the other 3 seats' entire hands (guaranteed valid 108-card conservation and different partner hand!)
+    dealt_b[other_seats[0]] = dealt_a[other_seats[1]]
+    dealt_b[other_seats[1]] = dealt_a[other_seats[2]]
+    dealt_b[other_seats[2]] = dealt_a[other_seats[0]]
+    assert np.array_equal(dealt_a[fixed_seat], dealt_b[fixed_seat])
+    assert not np.array_equal(dealt_a[(fixed_seat + 2) % 4], dealt_b[(fixed_seat + 2) % 4])
+    return dealt_a, dealt_b
+
+
+def test_shared_and_blind_information_isolation() -> None:
+    """Verify strict 3-layer information isolation between Shared-Hand Team 0 and Blind Team 1."""
+    cpp = _require_cpp()
+
+    # 1) PyTorch model layer: adversarial non-zero partner tensors must have ZERO effect on a blind model
+    blind_cfg = ModelConfig.compact()
+    blind_net = DanKSv5Net(blind_cfg, deploy_only=True).eval()
+    t_tmp = cpp.FastTable()
+    t_tmp.reset_seeded(812_000_001)
+    n_act = int(t_tmp.legal_actions_arrays()[0].shape[0])
+    s = np.empty((STATE_DIM,), dtype=np.float32)
+    h = np.empty((HISTORY_LEN, HISTORY_DIM), dtype=np.float32)
+    a = np.empty((n_act, ACTION_DIM), dtype=np.float32)
+    t_tmp.encode_public_state_into(int(t_tmp.current_seat), s, h)
+    t_tmp.encode_actions_into(int(t_tmp.current_seat), a)
+    off = torch.tensor([0, n_act], dtype=torch.int64)
+    rng_t = torch.Generator().manual_seed(77)
+    adv_ps = torch.randn((1, PARTNER_STATE_DIM), generator=rng_t)
+    adv_pb = torch.rand((1, PARTNER_BELIEF_GT_DIM), generator=rng_t)
+    adv_syn = torch.randn((n_act, PARTNER_SYNERGY_DIM), generator=rng_t)
+    with torch.no_grad():
+        out_none = blind_net.forward_public(
+            torch.from_numpy(s[None]), torch.from_numpy(h[None]), torch.from_numpy(a), off, return_belief=False
+        )
+        out_adv = blind_net.forward_public(
+            torch.from_numpy(s[None]),
+            torch.from_numpy(h[None]),
+            torch.from_numpy(a),
+            off,
+            return_belief=False,
+            partner_state=adv_ps,
+            partner_belief_gt=adv_pb,
+            action_synergy=adv_syn,
+        )
+    assert torch.equal(out_none.flat_logits, out_adv.flat_logits)
+    assert torch.equal(out_none.v_pub, out_adv.v_pub)
+
+    # 2) C++ BatchedEnvPool transport layer: under team_shared_mask=0b01, Team 1 (blind) gets strict zeros
+    #    even when caller pre-fills staging buffers with non-zero canary floats!
+    dealt_b1_a, dealt_b1_b = _make_paired_isolation_deals(fixed_seat=1)
+    dealt_s0_a, dealt_s0_b = _make_paired_isolation_deals(fixed_seat=0)
+
+    def _poll_first_step(dealt: np.ndarray, fp: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        pool = cpp.VectorizedEnvPool(num_envs=1, num_threads=1)
+        try:
+            spec = cpp.EpisodeSpec(
+                episode_id=0,
+                seed=812_000_010,
+                level_opt=0,
+                fp_opt=fp,
+                seat_shift=0,
+                partner_mode=1,
+                opponent_bucket=0,
+                record_seat_mask=0,
+                team_shared_mask=0b01,  # ONLY Team 0 (seats 0 & 2) has shared hand!
+                seat_slot_id=(SLOT_V5_CURRENT, SLOT_PFSP_0, SLOT_V5_CURRENT, SLOT_PFSP_0),
+                seat_temp=(0.0, 0.0, 0.0, 0.0),
+                dealt_hands=dealt,
+            )
+            pool.start_episodes([spec])
+            st_buf = np.full((2, STATE_DIM), 7.0, dtype=np.float32)
+            hi_buf = np.full((2, HISTORY_LEN, HISTORY_DIM), 7.0, dtype=np.float32)
+            ac_buf = np.full((4096, ACTION_DIM), 7.0, dtype=np.float32)
+            of_buf = np.zeros((3,), dtype=np.int64)
+            ps_buf = np.full((2, PARTNER_STATE_DIM), 99.0, dtype=np.float32)
+            pb_buf = np.full((2, PARTNER_BELIEF_GT_DIM), 99.0, dtype=np.float32)
+            sy_buf = np.full((4096, PARTNER_SYNERGY_DIM), 99.0, dtype=np.float32)
+            fb_tok = np.zeros((2, 512), dtype=np.int32)
+            fb_len = np.zeros((2,), dtype=np.int32)
+            fb_fea = np.zeros((16, 80), dtype=np.float32)
+            fb_off = np.zeros((3,), dtype=np.int64)
+            fb_sem = np.zeros((16,), dtype=np.int32)
+            req = pool.poll_next_bucket(
+                st_buf, hi_buf, ac_buf, of_buf,
+                fb_tok, fb_len, fb_fea, fb_off, fb_sem,
+                min_batch=1, max_wait_us=0,
+                v5_partner_state=ps_buf, v5_partner_belief=pb_buf, v5_action_synergy=sy_buf,
+            )
+            assert req.batch_size == 1
+            na = int(req.total_actions)
+            return (
+                st_buf[0].copy(),
+                ac_buf[:na].copy(),
+                ps_buf[0].copy(),
+                pb_buf[0].copy(),
+                sy_buf[:na].copy(),
+            )
+        finally:
+            pool.close()
+
+    # Blind seat 1 (Team 1): partner buffers MUST be overwritten to all zeros, and public state is identical
+    st1_a, ac1_a, ps1_a, pb1_a, sy1_a = _poll_first_step(dealt_b1_a, fp=1)
+    st1_b, ac1_b, ps1_b, pb1_b, sy1_b = _poll_first_step(dealt_b1_b, fp=1)
+    assert np.all(ps1_a == 0.0) and np.all(pb1_a == 0.0) and np.all(sy1_a == 0.0)
+    assert np.all(ps1_b == 0.0) and np.all(pb1_b == 0.0) and np.all(sy1_b == 0.0)
+    assert np.array_equal(st1_a, st1_b)
+    assert np.array_equal(ac1_a, ac1_b)
+
+    # Shared seat 0 (Team 0): public state is bit-exact identical, while partner_state strictly reflects partner hand change!
+    st0_a, ac0_a, ps0_a, pb0_a, sy0_a = _poll_first_step(dealt_s0_a, fp=0)
+    st0_b, ac0_b, ps0_b, pb0_b, sy0_b = _poll_first_step(dealt_s0_b, fp=0)
+    assert np.array_equal(st0_a, st0_b)
+    assert np.array_equal(ac0_a, ac0_b)
+    assert np.any(ps0_a != 0.0) and not np.array_equal(ps0_a, ps0_b)
+    assert not np.array_equal(pb0_a, pb0_b)
+
+    # 3) Model decision isolation: non-zero shared branch reacts strictly to partner hand; blind model is invariant
+    sh_cfg_d = ModelConfig.compact().to_dict()
+    sh_cfg_d["shared_partner_hand"] = True
+    sh_cfg_d["use_partner_belief_override"] = False
+    sh_cfg_d["use_partner_action_synergy"] = True
+    sh_net = DanKSv5Net(ModelConfig.from_dict(sh_cfg_d), deploy_only=True).eval()
+    with torch.no_grad():
+        # Give partner branches deterministic non-degenerate weights (simulating post-training state)
+        g_init = torch.Generator().manual_seed(2026)
+        assert sh_net.partner_state_encoder is not None
+        sh_net.partner_state_encoder.out_proj.weight.copy_(
+            torch.randn(sh_net.partner_state_encoder.out_proj.weight.shape, generator=g_init) * 0.2
+        )
+        assert sh_net.partner_synergy_encoder is not None
+        sh_net.partner_synergy_encoder.out_proj.weight.copy_(
+            torch.randn(sh_net.partner_synergy_encoder.out_proj.weight.shape, generator=g_init) * 0.2
+        )
+        h_zero = torch.zeros((1, HISTORY_LEN, HISTORY_DIM), dtype=torch.float32)
+        off0 = torch.tensor([0, ac0_a.shape[0]], dtype=torch.int64)
+        l_sh_a = sh_net.forward_public(
+            torch.from_numpy(st0_a[None]), h_zero, torch.from_numpy(ac0_a), off0, return_belief=False,
+            partner_state=torch.from_numpy(ps0_a[None]),
+            partner_belief_gt=torch.from_numpy(pb0_a[None]),
+            action_synergy=torch.from_numpy(sy0_a),
+        ).flat_logits
+        l_sh_b = sh_net.forward_public(
+            torch.from_numpy(st0_b[None]), h_zero, torch.from_numpy(ac0_b), off0, return_belief=False,
+            partner_state=torch.from_numpy(ps0_b[None]),
+            partner_belief_gt=torch.from_numpy(pb0_b[None]),
+            action_synergy=torch.from_numpy(sy0_b),
+        ).flat_logits
+        assert float((l_sh_a - l_sh_b).abs().max().item()) > 1e-4
+
+        off1 = torch.tensor([0, ac1_a.shape[0]], dtype=torch.int64)
+        l_bl_a = blind_net.forward_public(
+            torch.from_numpy(st1_a[None]), h_zero, torch.from_numpy(ac1_a), off1, return_belief=False,
+            partner_state=torch.from_numpy(ps1_a[None]),
+            partner_belief_gt=torch.from_numpy(pb1_a[None]),
+            action_synergy=torch.from_numpy(sy1_a),
+        ).flat_logits
+        l_bl_b = blind_net.forward_public(
+            torch.from_numpy(st1_b[None]), h_zero, torch.from_numpy(ac1_b), off1, return_belief=False,
+            partner_state=torch.from_numpy(ps1_b[None]),
+            partner_belief_gt=torch.from_numpy(pb1_b[None]),
+            action_synergy=torch.from_numpy(sy1_b),
+        ).flat_logits
+        assert torch.equal(l_bl_a, l_bl_b)
+
+
+def test_u0080_sha256_lock_and_no_silent_fallback() -> None:
+    """Verify P0-1: missing checkpoint or wrong SHA-256 fails closed without falling back to A100."""
+    from DanKS_v5.rl.diag_dual_shared_step1_3 import (
+        DEFAULT_U0080_CKPT,
+        EXPECTED_U0080_SHA256,
+        verify_checkpoint_sha256,
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        missing = Path(td) / "does_not_exist.pt"
+        with pytest.raises(FileNotFoundError):
+            verify_checkpoint_sha256(missing, EXPECTED_U0080_SHA256, label="u0080")
+
+        fake = Path(td) / "fake_a100.pt"
+        fake.write_bytes(b"not-u0080-weights")
+        with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+            verify_checkpoint_sha256(fake, EXPECTED_U0080_SHA256, label="u0080")
+
+    if DEFAULT_U0080_CKPT.is_file():
+        actual = verify_checkpoint_sha256(DEFAULT_U0080_CKPT, EXPECTED_U0080_SHA256, label="u0080")
+        assert actual == EXPECTED_U0080_SHA256
+
+
+def test_formal_acceptance_gates_and_seed_isolation() -> None:
+    """Verify P0-3 seed isolation (no 630M/700M) and Extra #4 fail-closed PROMOTE blocking."""
+    from DanKS_v5.rl.eval_dual_shared_acceptance import (
+        SPLIT_SEED_BASE,
+        evaluate_acceptance_gates,
+    )
+
+    # P0-3: zero overlap between dev_select and dev_val, and 630M / 700M strictly untouched!
+    assert SPLIT_SEED_BASE["dev_select"] == 615_000_000
+    assert SPLIT_SEED_BASE["dev_val"] == 615_100_000
+    assert SPLIT_SEED_BASE["shared_final_locked"] == 640_000_000
+    assert 630_000_000 not in SPLIT_SEED_BASE.values()
+    assert 700_000_000 not in SPLIT_SEED_BASE.values()
+
+    strong_primary = {"ev": {"ci95": [0.20, 0.40]}}
+    strong_pkg = {"delta_ev": {"ci95": [0.15, 0.35]}}
+    strong_guards = {
+        "vs_v46": {"paired_cand_minus_base": {"delta_ev": {"ci95": [0.05, 0.25]}}},
+        "vs_hco_avg": {"paired_cand_minus_base": {"delta_ev": {"ci95": [0.02, 0.22]}}},
+        "vs_fabledan": {"cand": {"wr_pct": 82.0}},
+    }
+
+    # Complete passing suite -> PROMOTE
+    gates, missing, verdict, allowed = evaluate_acceptance_gates(
+        primary_h2h=strong_primary,
+        paired_shared_pkg=strong_pkg,
+        guardrails=strong_guards,
+    )
+    assert verdict == "PROMOTE" and allowed is True and missing == []
+
+    # Missing control -> NEVER PROMOTE
+    gates_nc, missing_nc, verdict_nc, allowed_nc = evaluate_acceptance_gates(
+        primary_h2h=strong_primary,
+        paired_shared_pkg=None,
+        guardrails=strong_guards,
+    )
+    assert verdict_nc != "PROMOTE" and allowed_nc is False and "control" in missing_nc
+    assert gates_nc["gate_shared_pkg_vs_control"] == "MISSING"
+
+    # Missing any single third-party guardrail -> NEVER PROMOTE
+    for drop_k in ("vs_v46", "vs_hco_avg", "vs_fabledan"):
+        sub_g = {k: v for k, v in strong_guards.items() if k != drop_k}
+        _, miss_sub, verd_sub, allow_sub = evaluate_acceptance_gates(
+            primary_h2h=strong_primary,
+            paired_shared_pkg=strong_pkg,
+            guardrails=sub_g,
+        )
+        assert verd_sub != "PROMOTE" and allow_sub is False and drop_k in miss_sub
+
+    # Failing FableDan floor -> REJECT even if others pass
+    bad_fb = dict(strong_guards, vs_fabledan={"cand": {"wr_pct": 68.0}})
+    _, _, verd_fb, allow_fb = evaluate_acceptance_gates(
+        primary_h2h=strong_primary,
+        paired_shared_pkg=strong_pkg,
+        guardrails=bad_fb,
+    )
+    assert verd_fb == "REJECT" and allow_fb is False
+
+    # 0-deal guardrail entry MUST be treated as MISSING (NEVER PROMOTE!)
+    zero_v46 = dict(
+        strong_guards,
+        vs_v46={"paired_cand_minus_base": {"delta_ev": {"n_deals": 0, "ci95": [0.0, 0.0]}}},
+    )
+    gates_z, miss_z, verd_z, allow_z = evaluate_acceptance_gates(
+        primary_h2h=strong_primary,
+        paired_shared_pkg=strong_pkg,
+        guardrails=zero_v46,
+    )
+    assert verd_z != "PROMOTE" and allow_z is False and "vs_v46" in miss_z and gates_z["gate2_vs_v46"] == "MISSING"
+
+
+def test_runner_precision_context_restores_training_config() -> None:
+    """Verify Extra #2: eval FP32+TF32-off context restores exact training AMP/TF32 on normal & error exit."""
+    cfg = ModelConfig.compact()
+    net = DanKSv5Net(cfg, deploy_only=True).eval()
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    runner = GPUBatchRunnerV5(
+        model_config=cfg,
+        initial_v5_slots={SLOT_V5_CURRENT: net},
+        device=dev,
+        max_batch=8,
+        max_actions_per_batch=1024,
+        amp_dtype="auto",
+        allow_tf32=True,
+    )
+    prev_global_matmul = bool(torch.backends.cuda.matmul.allow_tf32) if dev == "cuda" else None
+    prev_global_cudnn = bool(torch.backends.cudnn.allow_tf32) if dev == "cuda" else None
+    try:
+        orig_amp_dtype = runner.amp_dtype
+        orig_amp_enabled = runner.amp_enabled
+        orig_allow_tf32 = runner.allow_tf32
+        if dev == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+
+        with runner.precision_context(amp_dtype="float32", allow_tf32=False):
+            assert runner.amp_dtype == torch.float32
+            assert runner.amp_enabled is False
+            assert runner.allow_tf32 is False
+            if dev == "cuda":
+                assert bool(torch.backends.cuda.matmul.allow_tf32) is False
+                assert bool(torch.backends.cudnn.allow_tf32) is False
+
+        assert runner.amp_dtype == orig_amp_dtype
+        assert runner.amp_enabled == orig_amp_enabled
+        assert runner.allow_tf32 == orig_allow_tf32
+        if dev == "cuda":
+            assert bool(torch.backends.cuda.matmul.allow_tf32) is True
+            assert bool(torch.backends.cudnn.allow_tf32) is True
+
+        # Also verify restoration on exception
+        with pytest.raises(ValueError, match="boom"):
+            with runner.precision_context(amp_dtype="float32", allow_tf32=False):
+                raise ValueError("boom")
+        assert runner.amp_dtype == orig_amp_dtype
+        assert runner.amp_enabled == orig_amp_enabled
+        assert runner.allow_tf32 == orig_allow_tf32
+        if dev == "cuda":
+            assert bool(torch.backends.cuda.matmul.allow_tf32) is True
+            assert bool(torch.backends.cudnn.allow_tf32) is True
+    finally:
+        if dev == "cuda" and prev_global_matmul is not None and prev_global_cudnn is not None:
+            torch.backends.cuda.matmul.allow_tf32 = prev_global_matmul
+            torch.backends.cudnn.allow_tf32 = prev_global_cudnn
+        runner.close()
+
+
+def test_fp32_eval_per_game_determinism_across_batch_and_envs() -> None:
+    """Verify P0-2 + Extra #1: per-game bit-exact consistency across min_batch, num_envs, num_threads, and repeats."""
+    cpp = _require_cpp()
+    from DanKS_v5.rl.eval_dual_shared_acceptance import _run_match
+    from DanKS_v5.rl.pareto_gate import make_deals_v5
+
+    u0080_path = _REPO_ROOT / "runs/v51_step3_kaggle_out/out/dual_50k_s1/deploy_actor_u0080.pt"
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    if u0080_path.is_file():
+        base_m, _ = load_deploy_checkpoint(u0080_path, map_location="cpu")
+        cand_m, _ = load_v5_deploy_into_shared(
+            u0080_path,
+            use_partner_belief_override=False,
+            use_partner_action_synergy=True,
+            deploy_only=True,
+            map_location="cpu",
+        )
+        # Perturb zero-init partner weights slightly so candidate differs from anchor!
+        with torch.no_grad():
+            assert cand_m.partner_state_encoder is not None
+            cand_m.partner_state_encoder.out_proj.weight.fill_(1e-3)
+    else:
+        base_m = DanKSv5Net(ModelConfig.compact(), deploy_only=True).eval()
+        sh_d = ModelConfig.compact().to_dict()
+        sh_d["shared_partner_hand"] = True
+        sh_d["use_partner_action_synergy"] = True
+        cand_m = DanKSv5Net(ModelConfig.from_dict(sh_d), deploy_only=True).eval()
+
+    deals = make_deals_v5(810_000_000, 4)
+    for i, d in enumerate(deals):
+        d["seed"] = 810_000_000 + i
+
+    configs = [
+        (1, 1, 1),   # single env, min_batch=1
+        (4, 2, 4),   # 4 envs, 2 threads, min_batch=4
+        (8, 2, 32),  # 8 envs, 2 threads, min_batch=32 (run 1)
+        (8, 2, 32),  # 8 envs, 2 threads, min_batch=32 (repeat run 2)
+    ]
+    baseline_records: list[dict[str, object]] | None = None
+    baseline_digest: str | None = None
+    for ne, nt, mb in configs:
+        pool = cpp.VectorizedEnvPool(num_envs=ne, num_threads=nt)
+        runner = GPUBatchRunnerV5(
+            model_config=cand_m.config,
+            initial_v5_slots={SLOT_V5_CURRENT: cand_m, SLOT_PFSP_0: base_m},
+            device=dev,
+            max_batch=128,
+            max_actions_per_batch=32768,
+            enable_shared_hand=True,
+            amp_dtype="float32",
+            allow_tf32=False,
+        )
+        try:
+            res = _run_match(
+                deals=deals,
+                team0_model=cand_m,
+                team1_slot=SLOT_PFSP_0,
+                runner=runner,
+                pool=pool,
+                team_shared_mask=0b01,
+                min_batch=mb,
+            )
+            if baseline_records is None:
+                baseline_records = res["per_game_records"]
+                baseline_digest = res["per_game_digest_sha256"]
+            else:
+                assert res["per_game_digest_sha256"] == baseline_digest
+                assert res["per_game_records"] == baseline_records
+        finally:
+            runner.close()
+            pool.close()

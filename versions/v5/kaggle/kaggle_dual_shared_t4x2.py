@@ -2,18 +2,25 @@
 """Kaggle T4x2 Dual-Arm Runner: DanKS v5 Dual Shared-Hand (`danks_v5_dual_shared_v1`).
 
 Runs the complete controlled workflow end-to-end on Kaggle T4x2 (or single GPU):
-  1. Stages code from GitHub branch `feat/v5-dual-shared-hand` (or local `DUAL_SHARED_REPO_DIR`)
-     and attaches frozen benchmark weights from `hachiko123/danks-v51-step2-payload`
-     (plus `deploy_actor_u0080.pt` if attached in any `/kaggle/input` dataset).
+  1. Stages code from GitHub branch `feat/v5-dual-shared-hand` (or local `DUAL_SHARED_REPO_DIR`),
+     attaches frozen benchmark weights from `hachiko123/danks-v51-step2-payload`, and strictly
+     mounts & SHA-256-verifies `v51-dual-u0080` (`deploy_actor_u0080.pt`, full SHA-256
+     `c1c0f2fc9d7f8f831dfb69e7f2954b538974fdabfd370cab4166d63b70d5b760`) from
+     `hachiko123/danks-v51-step3-dual-50k-solo-20k` (fail-closed; NEVER falls back to A100).
   2. Installs `pybind11` (+ `onnx`/`onnxruntime` for export), compiles C++20 `_danks_v5_cpp`,
-     and runs `test_v5_dual_shared.py` preflight (verifying Step-0 lossless parity).
-  3. Runs Steps 1-3 Zero-Training Defect Diagnostic & Oracle Partner-Belief Probe on 615M Dev.
-  4. Launches Step 5 Controlled Dual-Arm PPO in parallel across T4x2:
+     and runs `test_v5_dual_shared.py` preflight (verifying Step-0 lossless parity, FP32 eval
+     determinism, information isolation, and fail-closed acceptance gates).
+  3. Runs Steps 1-3 Zero-Training Defect Diagnostic & Partner-Belief Probe on 615_000_000 (FP32).
+  4. Launches Step 5 Controlled Dual-Arm PPO in parallel across T4x2 (AMP rollout; FP32 TF32-off
+     monitoring eval on `dev_select = 615_000_000`, 300 deals):
        - GPU 0 (`cuda:0`): `shared_full` (132d partner state + 16d synergy; hard belief override off by default)
        - GPU 1 (`cuda:1`): `blind_control` (identical deals, identical budget, blind dual)
      (Automatically runs sequentially if only 1 GPU is visible.)
-  5. Runs paired 615M Dev evaluation (`ΔG_total`, `ΔG_info = Shared - Control`, guardrails vs
-     V4.6/HCO-Avg/FableDan, 4 cooperation defect metrics) and exports verified opset-18 ONNX.
+  5. Runs zero-overlap paired validation on `dev_val = 615_100_000` (1,000 deals = 2,000 games/matchup,
+     strictly FP32 with TF32 disabled) reporting `ΔG_total`, `ΔG_shared_pkg = Shared - Control`
+     (combined package gain of shared hand + 341,992 residual params + 16d synergy + training variance),
+     required guardrails vs V4.6/HCO-Avg/FableDan, 4 cooperation defect metrics, and exports verified
+     opset-18 ONNX.
 
 Environment overrides (optional):
   DUAL_SHARED_GIT_URL     : git repo URL (default: https://github.com/Hachiko123456/DanKS.git)
@@ -49,6 +56,7 @@ PFSP_PROB = float(os.environ.get("DUAL_SHARED_PFSP_PROB", "0.0"))
 EVAL_DEALS = int(os.environ.get("DUAL_SHARED_EVAL_DEALS", "1000"))
 DIAG_DEALS = int(os.environ.get("DUAL_SHARED_DIAG_DEALS", "500"))
 SKIP_CONTROL = os.environ.get("DUAL_SHARED_SKIP_CTRL", "0").strip() == "1"
+EXPECTED_U0080_SHA256 = "c1c0f2fc9d7f8f831dfb69e7f2954b538974fdabfd370cab4166d63b70d5b760"
 
 WORK_ROOT = Path(os.environ.get("DUAL_SHARED_WORK_ROOT", "/kaggle/working")).resolve()
 OUT_ROOT = WORK_ROOT / "out_dual_shared"
@@ -87,15 +95,22 @@ def _run(cmd: list[str], *, cwd: Path, log_path: Path, env: dict[str, str] | Non
         raise RuntimeError(f"Command failed (rc={rc}): {' '.join(cmd)}")
 
 
-def _find_weight(filename: str) -> Path | None:
+def _find_weight(filename: str, *, prefer_substr: str = "") -> Path | None:
     search_roots = [Path("/kaggle/input"), WORK_ROOT, REPO_DIR / "runs"]
+    hits: list[Path] = []
     for root in search_roots:
         if not root.exists():
             continue
         for hit in root.rglob(filename):
             if hit.is_file():
-                return hit.resolve()
-    return None
+                hits.append(hit.resolve())
+    if not hits:
+        return None
+    if prefer_substr:
+        for h in hits:
+            if prefer_substr in str(h).replace("\\", "/"):
+                return h
+    return hits[0]
 
 
 def main() -> int:
@@ -139,25 +154,34 @@ def main() -> int:
         log_path=OUT_ROOT / "04_preflight_tests.log",
     )
 
-    # 4. Locate frozen weights (prefer u0080 if attached, else A100)
-    u0080_p = _find_weight("deploy_actor_u0080.pt")
-    a100_p = _find_weight("r4_i03_a100_exact.pt")
+    # 4. Strictly locate & SHA-256-verify frozen v51-dual-u0080 (NEVER fall back to A100!)
+    u0080_p = _find_weight("deploy_actor_u0080.pt", prefer_substr="dual_50k_s1")
+    if u0080_p is None:
+        raise FileNotFoundError(
+            "FATAL: deploy_actor_u0080.pt not found in /kaggle/input or workspace. "
+            "Mount kernel output `hachiko123/danks-v51-step3-dual-50k-solo-20k` (or a dataset "
+            "containing deploy_actor_u0080.pt). Automatic fallback to A100 is strictly forbidden."
+        )
+    u0080_sha = _sha256(u0080_p)
+    if u0080_sha.lower() != EXPECTED_U0080_SHA256:
+        raise RuntimeError(
+            f"FATAL: deploy_actor_u0080.pt SHA-256 mismatch at {u0080_p}: "
+            f"expected {EXPECTED_U0080_SHA256}, got {u0080_sha}"
+        )
+    init_ckpt = u0080_p
+
     v46_p = _find_weight("v46_r2_iter03_best_cand.pt")
     hco_avg_p = _find_weight("v5_hco_room_avg_deploy.pt")
     hco_win_p = _find_weight("v5_hco_winner_deploy.pt")
     fable_p = _find_weight("fabledan_weights.npz")
 
-    init_ckpt = u0080_p if u0080_p is not None else a100_p
-    if init_ckpt is None:
-        raise FileNotFoundError("Could not find deploy_actor_u0080.pt or r4_i03_a100_exact.pt in /kaggle/input")
-
     print(
-        f"[WEIGHTS] init={init_ckpt} ({_sha256(init_ckpt)[:12]}) | v46={v46_p} | "
+        f"[WEIGHTS VERIFIED] u0080={init_ckpt} (sha256={u0080_sha[:12]}... OK) | v46={v46_p} | "
         f"hco_avg={hco_avg_p} | hco_win={hco_win_p} | fable={fable_p}",
         flush=True,
     )
 
-    # 5. Step 1-3 Zero-Training Defect Diagnostic & Partner-Belief Probe
+    # 5. Step 1-3 Zero-Training Defect Diagnostic & Partner-Belief Probe (FP32 deterministic)
     if DIAG_DEALS > 0 and v46_p is not None:
         _run(
             [
@@ -165,10 +189,16 @@ def main() -> int:
                 "versions/v5/DanKS_v5/rl/diag_dual_shared_step1_3.py",
                 "--u0080-ckpt",
                 str(init_ckpt),
+                "--expected-u0080-sha256",
+                EXPECTED_U0080_SHA256,
                 "--v46-ckpt",
                 str(v46_p),
+                "--seed-base",
+                "615000000",
                 "--n-deals",
                 str(DIAG_DEALS),
+                "--amp-dtype",
+                "float32",
                 "--num-envs",
                 "64",
                 "--num-threads",
@@ -196,6 +226,10 @@ def main() -> int:
             str(out_dir),
             "--init-ckpt",
             str(init_ckpt),
+            "--expected-init-sha256",
+            EXPECTED_U0080_SHA256,
+            "--dev-seed-base",
+            "615000000",
             "--seed",
             str(SEED),
             "--games-per-update",
@@ -285,7 +319,7 @@ def main() -> int:
         _run(cmd_shared, cwd=REPO_DIR, log_path=OUT_ROOT / "06a_train_shared_full.log")
         _run(cmd_ctrl, cwd=REPO_DIR, log_path=OUT_ROOT / "06b_train_blind_control.log")
 
-    # 7. Paired 615M Dev Acceptance & ONNX Export
+    # 7. Zero-Overlap Paired Validation on dev_val (615_100_000, FP32 TF32-off) & ONNX Export
     best_shared = shared_dir / "best_deploy.pt"
     if not best_shared.is_file():
         best_shared = shared_dir / "final_deploy_shared_full.pt"
@@ -300,14 +334,18 @@ def main() -> int:
         str(best_shared),
         "--baseline",
         str(init_ckpt),
+        "--expected-baseline-sha256",
+        EXPECTED_U0080_SHA256,
         "--split",
-        "dev",
+        "dev_val",
+        "--amp-dtype",
+        "float32",
         "--n-deals",
         str(EVAL_DEALS),
         "--guardrail-deals",
         str(EVAL_DEALS),
         "--out-json",
-        str(OUT_ROOT / "eval_615m_paired_dual_shared.json"),
+        str(OUT_ROOT / "eval_615m_dev_val_paired_dual_shared.json"),
         "--export-onnx",
         str(OUT_ROOT / "danks_v5_dual_shared.onnx"),
     ]

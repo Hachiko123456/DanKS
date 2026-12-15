@@ -6,15 +6,19 @@ Supports strictly paired multi-arm experiments with split RNG streams:
   - ``--arm shared_state_only`` : 132d partner state zero-init residual + exact partner belief
                                   override (no per-action synergy residual; clean ablation).
   - ``--arm blind_control``     : identical budget, identical deals, identical opponent pool,
-                                  ``shared_partner_hand=False`` (clean ΔG_info = Shared - Control).
+                                  ``shared_partner_hand=False`` (paired ΔG_shared_pkg = Shared - Control).
 
 Key guarantees:
   1. Strict RNG stream isolation: ``deal_rng`` is 100% independent of ``opp_rng`` and model arm,
      guaranteeing identical dealt hands across ``shared_full`` and ``blind_control``.
-  2. Lossless Step-0 warmstart from frozen ``v51-dual-u0080`` (or ``A100``), verified at startup.
-  3. Mixed blind + optional Shared-Hand PFSP sparring inside one C++20 ``BatchedEnvPool``.
-  4. Full reproducibility archive: ``manifest.json``, ``ppo_metrics.jsonl``, periodic 615M Dev
-     evaluations (with 4 cooperation defect metrics + per-deal G array), resumable trainer state,
+  2. Strict ``v51-dual-u0080`` SHA-256 verification (no silent fallback to A100) and verified
+     Step-0 lossless warmstart at startup.
+  3. Training rollout uses hardware AMP; periodic Dev-Select (615_000_000, 300 deals) monitoring
+     strictly runs in FP32 with TF32 disabled via ``runner.precision_context`` and restores
+     training AMP/TF32 settings immediately on exit.
+  4. Mixed blind + optional Shared-Hand PFSP sparring inside one C++20 ``BatchedEnvPool``.
+  5. Full reproducibility archive: ``manifest.json``, ``ppo_metrics.jsonl``, periodic Dev-Select
+     evaluations (with 4 cooperation defect metrics + per-game digest), resumable trainer state,
      and deployable ``.pt`` checkpoints.
 """
 from __future__ import annotations
@@ -68,7 +72,11 @@ from DanKS_v5.model.network import (
 )
 from DanKS_v5.model.v46_adapter import load_v46_adapter
 from DanKS_v5.rl.csr_buffer import CSRRolloutBuffer, PARTNER_MODE_SELFPLAY
-from DanKS_v5.rl.diag_dual_shared_step1_3 import compute_coop_defect_metrics
+from DanKS_v5.rl.diag_dual_shared_step1_3 import (
+    EXPECTED_U0080_SHA256,
+    compute_coop_defect_metrics,
+    verify_checkpoint_sha256,
+)
 from DanKS_v5.rl.gpu_batch_runner import (
     GPUBatchRunnerV5,
     SLOT_FABLEDAN,
@@ -164,7 +172,11 @@ def _eval_dev_vs_anchor(
     pool: Any,
     anchor_slot: int,
     team_shared_mask: int,
+    min_batch: int = 32,
+    eval_amp_dtype: str = "float32",
+    eval_allow_tf32: bool = False,
 ) -> dict[str, Any]:
+    """Run deterministic FP32 (TF32-off) eval and restore runner's training AMP/TF32 on exit."""
     cpp = native_bridge.require_native_module()
     runner.update_slot_weights(SLOT_V5_CURRENT, model)
     specs = []
@@ -192,11 +204,15 @@ def _eval_dev_vs_anchor(
                 )
             )
             ep_id += 1
-    pool.start_episodes(specs)
-    runner.run_pool(pool, min_batch=32, max_wait_us=250)
-    packed, summaries = pool.drain_completed_rollout()
+    with runner.precision_context(amp_dtype=eval_amp_dtype, allow_tf32=eval_allow_tf32):
+        pool.start_episodes(specs)
+        runner.run_pool(pool, min_batch=min_batch, max_wait_us=250)
+        packed, summaries = pool.drain_completed_rollout()
     res = compute_coop_defect_metrics(packed, summaries)
     res["deal_g_means"] = [round(float(x), 4) for x in res["deal_g_means"].tolist()]
+    res["eval_amp_dtype"] = str(eval_amp_dtype)
+    res["eval_allow_tf32"] = bool(eval_allow_tf32)
+    res.pop("per_game_records", None)
     return res
 
 
@@ -279,6 +295,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--init-ckpt", type=Path, default=DEFAULT_U0080_CKPT)
+    parser.add_argument(
+        "--expected-init-sha256",
+        type=str,
+        default=EXPECTED_U0080_SHA256,
+        help="Required full SHA-256 of --init-ckpt (default: frozen v51-dual-u0080; fail closed on mismatch).",
+    )
+    parser.add_argument(
+        "--allow-non-u0080",
+        action="store_true",
+        help="Explicitly disable the default u0080 SHA-256 lock (for custom experiments only).",
+    )
     parser.add_argument("--anchor-ckpt", type=Path, default=None, help="Blind dual anchor (defaults to --init-ckpt)")
     parser.add_argument("--v46-ckpt", type=Path, default=DEFAULT_V46_CKPT)
     parser.add_argument("--hco-avg-ckpt", type=Path, default=DEFAULT_HCO_AVG_CKPT)
@@ -339,8 +366,19 @@ def main(argv: list[str] | None = None) -> int:
     if device.type == "cuda":
         torch.cuda.manual_seed_all(args.seed)
 
-    init_ckpt = args.init_ckpt if args.init_ckpt.is_file() else DEFAULT_A100_CKPT
-    anchor_ckpt = args.anchor_ckpt if (args.anchor_ckpt is not None and args.anchor_ckpt.is_file()) else init_ckpt
+    init_ckpt = args.init_ckpt
+    init_sha = verify_checkpoint_sha256(
+        init_ckpt,
+        None if args.allow_non_u0080 else args.expected_init_sha256,
+        label="init checkpoint (--init-ckpt)",
+    )
+    if args.anchor_ckpt is not None:
+        anchor_ckpt = args.anchor_ckpt
+        if not anchor_ckpt.is_file():
+            raise FileNotFoundError(f"Explicit --anchor-ckpt not found: {anchor_ckpt}")
+    else:
+        anchor_ckpt = init_ckpt
+    _ = init_sha
 
     is_shared = args.arm != "blind_control"
     use_syn = args.arm == "shared_full"
