@@ -1,0 +1,20 @@
+{
+  "id": "hachiko123/danks-v5-dual-shared-hand-stage1-t4x2",
+  "title": "DanKS v5 Dual Shared-Hand Stage1 T4x2",
+  "code_file": "kaggle_dual_shared_t4x2.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "keywords": [
+    "gpu"
+  ],
+  "dataset_sources": [
+    "hachiko123/danks-v51-step2-payload"
+  ],
+  "competition_sources": [],
+  "kernel_sources": [],
+  "model_sources": []
+}

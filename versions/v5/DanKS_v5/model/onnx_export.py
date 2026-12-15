@@ -31,8 +31,13 @@ from DanKS_v5.core.schema import (
     BELIEF_BOMB_DIM,
     HISTORY_DIM,
     HISTORY_LEN,
+    PARTNER_BELIEF_GT_DIM,
+    PARTNER_STATE_DIM,
+    PARTNER_SYNERGY_DIM,
     SCHEMA_SHA256,
     SCHEMA_VERSION,
+    SHARED_SCHEMA_SHA256,
+    SHARED_SCHEMA_VERSION,
     STATE_DIM,
 )
 from DanKS_v5.model.network import DanKSv5Net
@@ -44,22 +49,38 @@ def build_v5_onnx_semantic_metadata(
 ) -> dict[str, str]:
     """Build fail-closed semantic contract metadata embedded into the ONNX protobuf."""
     num_params = sum(int(p.numel()) for p in model.parameters())
+    is_shared = bool(
+        model.config.shared_partner_hand or model.config.use_partner_belief_override
+    )
     meta: dict[str, str] = {
-        "model_family": "danks_v5",
+        "model_family": "danks_v5_dual_shared" if is_shared else "danks_v5",
         "schema_version": str(SCHEMA_VERSION),
         "schema_sha256": str(SCHEMA_SHA256),
-        "arch_version": "v50",
+        "arch_version": "v50_dual_shared" if is_shared else "v50",
         "state_dim": str(STATE_DIM),
         "action_dim": str(ACTION_DIM),
         "history_len": str(HISTORY_LEN),
         "history_dim": str(HISTORY_DIM),
         "action_kind_dim": str(ACTION_KIND_DIM),
         "belief_bomb_dim": str(BELIEF_BOMB_DIM),
-        "use_belief_in_actor": "true",
-        "use_card_conv": "true",
+        "use_belief_in_actor": "true" if model.config.use_belief_in_actor else "false",
+        "use_card_conv": "true" if model.config.use_card_conv else "false",
         "history_encoder_type": "seat_attentive_transformer",
         "num_params": str(num_params),
     }
+    if is_shared:
+        meta["shared_schema_version"] = str(SHARED_SCHEMA_VERSION)
+        meta["shared_schema_sha256"] = str(SHARED_SCHEMA_SHA256)
+        meta["shared_partner_hand"] = "true" if model.config.shared_partner_hand else "false"
+        meta["use_partner_belief_override"] = (
+            "true" if model.config.use_partner_belief_override else "false"
+        )
+        meta["use_partner_action_synergy"] = (
+            "true" if model.config.use_partner_action_synergy else "false"
+        )
+        meta["partner_state_dim"] = str(PARTNER_STATE_DIM)
+        meta["partner_belief_gt_dim"] = str(PARTNER_BELIEF_GT_DIM)
+        meta["partner_synergy_dim"] = str(PARTNER_SYNERGY_DIM)
     if extra_metadata:
         for k, v in extra_metadata.items():
             meta[str(k)] = str(v)
@@ -83,6 +104,41 @@ class _DanKSv5OnnxWrapper(nn.Module):
         return out.flat_logits, out.v_pub
 
 
+class _DanKSv5SharedOnnxWrapper(nn.Module):
+    def __init__(self, model: DanKSv5Net) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self,
+        state_vec: Tensor,
+        history_seq: Tensor,
+        flat_actions: Tensor,
+        partner_state: Tensor,
+        partner_belief_gt: Tensor,
+        action_synergy: Tensor,
+    ) -> tuple[Tensor, Tensor]:
+        dummy_offsets = torch.zeros((2,), dtype=torch.int64, device=flat_actions.device)
+        out = self.model.forward_public(
+            state_vec,
+            history_seq,
+            flat_actions,
+            dummy_offsets,
+            return_belief=False,
+            partner_state=partner_state,
+            partner_belief_gt=partner_belief_gt,
+            action_synergy=action_synergy,
+        )
+        # Keep the 6-input ONNX contract invariant across all shared-hand variants
+        # (e.g. use_partner_belief_override=False or use_partner_action_synergy=False).
+        zero_anchor = (
+            partner_state.sum() * 0.0
+            + partner_belief_gt.sum() * 0.0
+            + action_synergy.sum() * 0.0
+        )
+        return out.flat_logits + zero_anchor, out.v_pub + zero_anchor
+
+
 def export_danks_v5_onnx(
     model: DanKSv5Net,
     onnx_path: str | Path,
@@ -92,13 +148,20 @@ def export_danks_v5_onnx(
     bench_latency: bool = True,
     extra_metadata: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Export ``DanKSv5Net`` to self-contained FP32 ONNX opset-18 with embedded contract metadata."""
+    """Export ``DanKSv5Net`` (base or Dual Shared-Hand) to self-contained FP32 ONNX opset-18."""
     dst = Path(onnx_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     cpu_model = DanKSv5Net(model.config, deploy_only=True).to("cpu").eval()
     cpu_model.load_state_dict(model.deploy_state_dict(), strict=True)
-    wrapper = _DanKSv5OnnxWrapper(cpu_model).eval()
+    is_shared = bool(
+        cpu_model.config.shared_partner_hand or cpu_model.config.use_partner_belief_override
+    )
+    wrapper: nn.Module = (
+        _DanKSv5SharedOnnxWrapper(cpu_model).eval()
+        if is_shared
+        else _DanKSv5OnnxWrapper(cpu_model).eval()
+    )
     semantic_meta = build_v5_onnx_semantic_metadata(cpu_model, extra_metadata=extra_metadata)
 
     rng = np.random.default_rng(20261211)
@@ -111,19 +174,46 @@ def export_danks_v5_onnx(
     dummy_a[:, 65] = 1.0  # rank one-hot
 
     with torch.no_grad():
-        torch.onnx.export(
-            wrapper,
-            (dummy_s, dummy_h, dummy_a),
-            str(dst),
-            opset_version=int(opset_version),
-            input_names=["state_vec", "history_seq", "flat_actions"],
-            output_names=["logits", "v_pub"],
-            dynamic_axes={
-                "flat_actions": {0: "num_actions"},
-                "logits": {0: "num_actions"},
-            },
-            dynamo=False,
-        )
+        if is_shared:
+            dummy_ps = torch.zeros((1, PARTNER_STATE_DIM), dtype=torch.float32)
+            dummy_ps[0, 131] = 1.0
+            dummy_pb = torch.zeros((1, PARTNER_BELIEF_GT_DIM), dtype=torch.float32)
+            dummy_syn = torch.zeros((24, PARTNER_SYNERGY_DIM), dtype=torch.float32)
+            torch.onnx.export(
+                wrapper,
+                (dummy_s, dummy_h, dummy_a, dummy_ps, dummy_pb, dummy_syn),
+                str(dst),
+                opset_version=int(opset_version),
+                input_names=[
+                    "state_vec",
+                    "history_seq",
+                    "flat_actions",
+                    "partner_state",
+                    "partner_belief_gt",
+                    "action_synergy",
+                ],
+                output_names=["logits", "v_pub"],
+                dynamic_axes={
+                    "flat_actions": {0: "num_actions"},
+                    "action_synergy": {0: "num_actions"},
+                    "logits": {0: "num_actions"},
+                },
+                dynamo=False,
+            )
+        else:
+            torch.onnx.export(
+                wrapper,
+                (dummy_s, dummy_h, dummy_a),
+                str(dst),
+                opset_version=int(opset_version),
+                input_names=["state_vec", "history_seq", "flat_actions"],
+                output_names=["logits", "v_pub"],
+                dynamic_axes={
+                    "flat_actions": {0: "num_actions"},
+                    "logits": {0: "num_actions"},
+                },
+                dynamo=False,
+            )
 
     # Embed semantic metadata and enforce 100% single-file self-contained protobuf (no .data sidecars)
     import onnx
@@ -169,6 +259,21 @@ def export_danks_v5_onnx(
         for k, v in semantic_meta.items():
             if loaded_meta.get(k) != v:
                 raise RuntimeError(f"ONNX metadata mismatch for {k!r}: got {loaded_meta.get(k)!r} != {v!r}")
+        expected_inputs = (
+            [
+                "state_vec",
+                "history_seq",
+                "flat_actions",
+                "partner_state",
+                "partner_belief_gt",
+                "action_synergy",
+            ]
+            if is_shared
+            else ["state_vec", "history_seq", "flat_actions"]
+        )
+        actual_inputs = [inp.name for inp in sess.get_inputs()]
+        if actual_inputs != expected_inputs:
+            raise RuntimeError(f"ONNX input contract mismatch: got {actual_inputs} != {expected_inputs}")
 
         if verify_parity:
             max_logit_diff = 0.0
@@ -197,16 +302,41 @@ def export_danks_v5_onnx(
                 a_np[:, 85] = (kinds == 0).astype(np.float32)
                 a_np[:, 86] = np.isin(kinds, [8, 9, 10]).astype(np.float32)
 
-                with torch.no_grad():
-                    pt_l, pt_v = wrapper(
-                        torch.from_numpy(s_np),
-                        torch.from_numpy(h_np),
-                        torch.from_numpy(a_np),
+                if is_shared:
+                    ps_np = rng.uniform(0.0, 0.5, size=(1, PARTNER_STATE_DIM)).astype(np.float32)
+                    pb_np = rng.uniform(0.0, 0.5, size=(1, PARTNER_BELIEF_GT_DIM)).astype(np.float32)
+                    syn_np = rng.uniform(0.0, 1.0, size=(case_n, PARTNER_SYNERGY_DIM)).astype(np.float32)
+                    with torch.no_grad():
+                        pt_l, pt_v = wrapper(
+                            torch.from_numpy(s_np),
+                            torch.from_numpy(h_np),
+                            torch.from_numpy(a_np),
+                            torch.from_numpy(ps_np),
+                            torch.from_numpy(pb_np),
+                            torch.from_numpy(syn_np),
+                        )
+                    ort_l, ort_v = sess.run(
+                        ["logits", "v_pub"],
+                        {
+                            "state_vec": s_np,
+                            "history_seq": h_np,
+                            "flat_actions": a_np,
+                            "partner_state": ps_np,
+                            "partner_belief_gt": pb_np,
+                            "action_synergy": syn_np,
+                        },
                     )
-                ort_l, ort_v = sess.run(
-                    ["logits", "v_pub"],
-                    {"state_vec": s_np, "history_seq": h_np, "flat_actions": a_np},
-                )
+                else:
+                    with torch.no_grad():
+                        pt_l, pt_v = wrapper(
+                            torch.from_numpy(s_np),
+                            torch.from_numpy(h_np),
+                            torch.from_numpy(a_np),
+                        )
+                    ort_l, ort_v = sess.run(
+                        ["logits", "v_pub"],
+                        {"state_vec": s_np, "history_seq": h_np, "flat_actions": a_np},
+                    )
                 l_diff = float(np.max(np.abs(pt_l.numpy() - ort_l)))
                 v_diff = float(np.max(np.abs(pt_v.numpy() - ort_v)))
                 max_logit_diff = max(max_logit_diff, l_diff)
@@ -235,6 +365,10 @@ def export_danks_v5_onnx(
                 a_np[np.arange(bench_n), 54 + kinds] = 1.0
                 a_np[np.arange(bench_n), 65 + rng.integers(0, 15, size=bench_n)] = 1.0
                 feed = {"state_vec": s_np, "history_seq": h_np, "flat_actions": a_np}
+                if is_shared:
+                    feed["partner_state"] = np.zeros((1, PARTNER_STATE_DIM), dtype=np.float32)
+                    feed["partner_belief_gt"] = np.zeros((1, PARTNER_BELIEF_GT_DIM), dtype=np.float32)
+                    feed["action_synergy"] = np.zeros((bench_n, PARTNER_SYNERGY_DIM), dtype=np.float32)
                 for _ in range(5):
                     sess.run(["logits", "v_pub"], feed)
                 iters = 25 if bench_n <= 120 else 12

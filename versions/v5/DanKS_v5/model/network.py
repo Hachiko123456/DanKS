@@ -51,8 +51,12 @@ from DanKS_v5.core.schema import (
     LEVEL_PERMS,
     NUM_LEVELS,
     NUM_OPPONENT_BUCKETS,
+    PARTNER_BELIEF_GT_DIM,
     PARTNER_MODE_DIM,
+    PARTNER_STATE_DIM,
+    PARTNER_SYNERGY_DIM,
     SCHEMA_VERSION,
+    SHARED_SCHEMA_VERSION,
     STATE_COL_CTRL_OPP_LE5,
     STATE_DIM,
     STATE_OFFSET_LAST_PLAYER,
@@ -113,6 +117,16 @@ class ModelConfig:
     use_own_kind_rel_cmp: bool = True
     use_card_conv: bool = True
 
+    # Dual Shared-Hand extension (`danks_v5_dual_shared_v1`, zero-OOD additive)
+    shared_partner_hand: bool = False
+    use_partner_belief_override: bool = False
+    use_partner_action_synergy: bool = False
+    partner_state_dim: int = PARTNER_STATE_DIM
+    partner_belief_gt_dim: int = PARTNER_BELIEF_GT_DIM
+    partner_synergy_dim: int = PARTNER_SYNERGY_DIM
+    partner_hidden_dim: int = 256
+    partner_synergy_hidden_dim: int = 128
+
     # Shared public state width O(B) & per-action stream width O(N)
     d_model: int = 512
     d_action: int = 320
@@ -160,8 +174,15 @@ class ModelConfig:
         self.use_per_action_belief = bool(self.use_per_action_belief)
         self.use_own_kind_rel_cmp = bool(self.use_own_kind_rel_cmp)
         self.use_card_conv = bool(self.use_card_conv)
+        self.shared_partner_hand = bool(self.shared_partner_hand)
+        self.use_partner_belief_override = bool(self.use_partner_belief_override)
+        self.use_partner_action_synergy = bool(self.use_partner_action_synergy)
         if self.use_per_action_belief and not self.use_belief_in_actor:
             raise ValueError("use_per_action_belief=True requires use_belief_in_actor=True")
+        if self.use_partner_action_synergy and not self.shared_partner_hand:
+            raise ValueError("use_partner_action_synergy=True requires shared_partner_hand=True")
+        if self.use_partner_belief_override and not self.use_belief_in_actor:
+            raise ValueError("use_partner_belief_override=True requires use_belief_in_actor=True")
         if self.history_d_model % self.history_num_heads != 0:
             raise ValueError("history_d_model must be divisible by history_num_heads")
 
@@ -1218,6 +1239,81 @@ class PrivilegedOracleCriticV5(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+class PartnerStateResidualEncoderV5(nn.Module):
+    """Zero-initialized residual branch encoding partner's exact hand + struct + team bounds (`132 -> d_model`)."""
+
+    def __init__(self, in_dim: int, hidden_dim: int, out_dim: int) -> None:
+        super().__init__()
+        self.in_norm = nn.LayerNorm(int(in_dim))
+        self.fc1 = nn.Linear(int(in_dim), int(hidden_dim))
+        self.act1 = nn.SiLU()
+        self.block = ResMLPBlock(int(hidden_dim), int(hidden_dim))
+        self.out_norm = nn.LayerNorm(int(hidden_dim))
+        self.out_proj = nn.Linear(int(hidden_dim), int(out_dim))
+
+        _init_layernorm(self.in_norm)
+        _init_linear(self.fc1, gain=math.sqrt(2.0))
+        _init_layernorm(self.out_norm)
+        _init_linear(self.out_proj, gain=0.0)
+
+    def forward(self, partner_state: Tensor) -> Tensor:
+        if partner_state.shape[0] == 0:
+            return partner_state.new_empty((0, self.out_proj.out_features))
+        x = self.act1(self.fc1(self.in_norm(partner_state)))
+        x = self.block(x)
+        return self.out_proj(self.out_norm(x))
+
+
+class PartnerSynergyResidualEncoderV5(nn.Module):
+    """Zero-initialized O(total_N) residual branch encoding exact per-action partner synergy (`16 -> d_action`)."""
+
+    def __init__(self, in_dim: int, hidden_dim: int, out_dim: int) -> None:
+        super().__init__()
+        self.in_norm = nn.LayerNorm(int(in_dim))
+        self.fc1 = nn.Linear(int(in_dim), int(hidden_dim))
+        self.act1 = nn.SiLU()
+        self.out_proj = nn.Linear(int(hidden_dim), int(out_dim))
+
+        _init_layernorm(self.in_norm)
+        _init_linear(self.fc1, gain=math.sqrt(2.0))
+        _init_linear(self.out_proj, gain=0.0)
+
+    def forward(self, action_synergy: Tensor) -> Tensor:
+        if action_synergy.shape[0] == 0:
+            return action_synergy.new_empty((0, self.out_proj.out_features))
+        return self.out_proj(self.act1(self.fc1(self.in_norm(action_synergy))))
+
+
+def apply_partner_belief_override(
+    b_dist_logits: Tensor,
+    b_bomb_logits: Tensor,
+    partner_belief_gt: Tensor,
+) -> tuple[Tensor, Tensor]:
+    """Overwrite partner belief seat (slot 1) with exact ground-truth and renormalize 2-enemy seats.
+
+    Strictly detached float32 and ONNX opset-18 safe (zero in-place writes, zero div-by-zero).
+    """
+    batch_size = int(b_dist_logits.shape[0])
+    p_part = partner_belief_gt[:, :16].detach().float().clamp(min=0.0, max=1.0)
+    opp_logits = torch.stack(
+        [b_dist_logits[:, 0, :], b_dist_logits[:, 2, :]], dim=1
+    ).detach().float()
+    opp_cond = F.softmax(opp_logits, dim=1)
+    opp_rem = (1.0 - p_part).clamp(min=0.0, max=1.0)
+    b_dist_probs = torch.stack(
+        [opp_cond[:, 0, :] * opp_rem, p_part, opp_cond[:, 1, :] * opp_rem],
+        dim=1,
+    )
+
+    raw_bb = torch.sigmoid(b_bomb_logits.detach().float()).view(batch_size, 5, 3)
+    p_threats = partner_belief_gt[:, 16:21].detach().float().clamp(min=0.0, max=1.0)
+    b_bomb_probs = torch.stack(
+        [raw_bb[:, :, 0], p_threats, raw_bb[:, :, 2]],
+        dim=2,
+    ).reshape(batch_size, 15)
+    return b_dist_probs, b_bomb_probs
+
+
 class DanKSv5Net(nn.Module):
     """DanKS v5.0 strictly O(N) pure-neural Actor-Critic with Per-Action Belief Coupling."""
 
@@ -1258,6 +1354,25 @@ class DanKSv5Net(nn.Module):
         else:
             self.belief_actor_proj = None
 
+        self.partner_state_encoder: PartnerStateResidualEncoderV5 | None = (
+            PartnerStateResidualEncoderV5(
+                in_dim=self.config.partner_state_dim,
+                hidden_dim=self.config.partner_hidden_dim,
+                out_dim=self.config.d_model,
+            )
+            if self.config.shared_partner_hand
+            else None
+        )
+        self.partner_synergy_encoder: PartnerSynergyResidualEncoderV5 | None = (
+            PartnerSynergyResidualEncoderV5(
+                in_dim=self.config.partner_synergy_dim,
+                hidden_dim=self.config.partner_synergy_hidden_dim,
+                out_dim=self.config.d_action,
+            )
+            if (self.config.shared_partner_hand and self.config.use_partner_action_synergy)
+            else None
+        )
+
         self.v_pub_head = PublicValueHeadV5(self.config)
         self.belief_head: BeliefHeadV5 | None = (
             None if (self.deploy_only and not self.config.use_belief_in_actor) else BeliefHeadV5(self.config)
@@ -1276,6 +1391,10 @@ class DanKSv5Net(nn.Module):
         ]
         if self.belief_actor_proj is not None:
             mods.append(self.belief_actor_proj)
+        if self.partner_state_encoder is not None:
+            mods.append(self.partner_state_encoder)
+        if self.partner_synergy_encoder is not None:
+            mods.append(self.partner_synergy_encoder)
         params: list[nn.Parameter] = []
         for m in mods:
             params.extend(m.parameters())
@@ -1311,20 +1430,28 @@ class DanKSv5Net(nn.Module):
         inter_n = _cnt(self.interaction)
         policy_n = _cnt(self.policy_head)
         belief_actor_n = _cnt(self.belief_actor_proj)
+        partner_state_n = _cnt(self.partner_state_encoder)
+        partner_syn_n = _cnt(self.partner_synergy_encoder)
         v_pub_n = _cnt(self.v_pub_head)
         belief_n = _cnt(self.belief_head)
         oracle_n = _cnt(self.oracle_critic)
         deploy_n = (
-            state_n + action_n + inter_n + policy_n + belief_actor_n + v_pub_n
+            state_n + action_n + inter_n + policy_n + belief_actor_n
+            + partner_state_n + partner_syn_n + v_pub_n
             + (belief_n if self.config.use_belief_in_actor else 0)
         )
-        public_n = state_n + action_n + inter_n + policy_n + belief_actor_n + v_pub_n + belief_n
+        public_n = (
+            state_n + action_n + inter_n + policy_n + belief_actor_n
+            + partner_state_n + partner_syn_n + v_pub_n + belief_n
+        )
         return {
             "state_encoder": state_n,
             "action_encoder": action_n,
             "interaction": inter_n,
             "policy_head": policy_n,
             "belief_actor_proj": belief_actor_n,
+            "partner_state_encoder": partner_state_n,
+            "partner_synergy_encoder": partner_syn_n,
             "v_pub_head": v_pub_n,
             "belief_head": belief_n,
             "oracle_critic": oracle_n,
@@ -1355,6 +1482,9 @@ class DanKSv5Net(nn.Module):
         *,
         return_belief: bool = True,
         detach_v_pub: bool = False,
+        partner_state: Tensor | None = None,
+        partner_belief_gt: Tensor | None = None,
+        action_synergy: Tensor | None = None,
     ) -> PublicForwardOutput:
         batch_size = int(state_vec.shape[0])
         total_n = int(flat_actions.shape[0])
@@ -1372,8 +1502,13 @@ class DanKSv5Net(nn.Module):
             if return_belief:
                 belief_dist_logits, belief_bomb_logits = b_dist, b_bomb
             if batch_size > 0:
-                b_dist_probs = F.softmax(b_dist.detach().float(), dim=1)       # [B, 3, 16]
-                b_bomb_probs = torch.sigmoid(b_bomb.detach().float())          # [B, 15]
+                if self.config.use_partner_belief_override and partner_belief_gt is not None:
+                    b_dist_probs, b_bomb_probs = apply_partner_belief_override(
+                        b_dist, b_bomb, partner_belief_gt
+                    )
+                else:
+                    b_dist_probs = F.softmax(b_dist.detach().float(), dim=1)       # [B, 3, 16]
+                    b_bomb_probs = torch.sigmoid(b_bomb.detach().float())          # [B, 15]
                 b_probs_flat = torch.cat(
                     [b_dist_probs.reshape(batch_size, -1), b_bomb_probs], dim=-1
                 ).to(dtype=h_s.dtype)
@@ -1384,6 +1519,10 @@ class DanKSv5Net(nn.Module):
             h_s_actor = h_s
             if return_belief and self.belief_head is not None:
                 belief_dist_logits, belief_bomb_logits = self.belief_head(h_s)
+
+        if self.partner_state_encoder is not None and partner_state is not None and batch_size > 0:
+            ps_w = partner_state if partner_state.dtype == h_s_actor.dtype else partner_state.to(dtype=h_s_actor.dtype)
+            h_s_actor = h_s_actor + self.partner_state_encoder(ps_w)
 
         if batch_size == 0 or total_n == 0:
             seg_ids: Tensor | None = None
@@ -1410,6 +1549,9 @@ class DanKSv5Net(nn.Module):
             kind_idx = None if is_single else kind_oh.argmax(dim=-1)
 
         h_a = self.action_encoder(expanded_actions)
+        if self.partner_synergy_encoder is not None and action_synergy is not None and total_n > 0:
+            syn_w = action_synergy if action_synergy.dtype == h_a.dtype else action_synergy.to(dtype=h_a.dtype)
+            h_a = h_a + self.partner_synergy_encoder(syn_w)
         fused = self.interaction(
             h_s_actor,
             h_a,
@@ -1438,6 +1580,9 @@ class DanKSv5Net(nn.Module):
         action_mat: Tensor | np.ndarray,
         *,
         temperature: float = 0.0,
+        partner_state: Tensor | np.ndarray | None = None,
+        partner_belief_gt: Tensor | np.ndarray | None = None,
+        action_synergy: Tensor | np.ndarray | None = None,
     ) -> SingleStepAction:
         num_actions = int(action_mat.shape[0])
         if num_actions == 1:
@@ -1451,8 +1596,30 @@ class DanKSv5Net(nn.Module):
         if h_t.ndim == 2:
             h_t = h_t.unsqueeze(0)
         a_t = torch.as_tensor(np.asarray(action_mat), dtype=dtype, device=device)
+        ps_t: Tensor | None = None
+        if partner_state is not None:
+            ps_t = torch.as_tensor(np.asarray(partner_state), dtype=dtype, device=device)
+            if ps_t.ndim == 1:
+                ps_t = ps_t.unsqueeze(0)
+        pb_t: Tensor | None = None
+        if partner_belief_gt is not None:
+            pb_t = torch.as_tensor(np.asarray(partner_belief_gt), dtype=torch.float32, device=device)
+            if pb_t.ndim == 1:
+                pb_t = pb_t.unsqueeze(0)
+        syn_t: Tensor | None = None
+        if action_synergy is not None:
+            syn_t = torch.as_tensor(np.asarray(action_synergy), dtype=dtype, device=device)
         offsets = torch.tensor([0, num_actions], dtype=torch.int64, device=device)
-        out = self.forward_public(s_t, h_t, a_t, offsets, return_belief=False)
+        out = self.forward_public(
+            s_t,
+            h_t,
+            a_t,
+            offsets,
+            return_belief=False,
+            partner_state=ps_t,
+            partner_belief_gt=pb_t,
+            action_synergy=syn_t,
+        )
         local_idx, logp = segment_sample(out.flat_logits, offsets, temperature=float(temperature))
         return SingleStepAction(
             chosen_idx=int(local_idx[0].item()),
@@ -1481,6 +1648,9 @@ class DanKSv5Net(nn.Module):
         payload = {
             "checkpoint_format": DEPLOY_CHECKPOINT_FORMAT,
             "schema_version": self.config.schema_version,
+            "shared_schema_version": (
+                SHARED_SCHEMA_VERSION if self.config.shared_partner_hand else None
+            ),
             "deploy_only": True,
             "config": self.config.to_dict(),
             "state_dict": deploy_sd,
@@ -1541,6 +1711,63 @@ def load_deploy_checkpoint(
     return model, dict(payload.get("metadata") or {})
 
 
+def load_v5_deploy_into_shared(
+    path: str | Path,
+    *,
+    use_partner_belief_override: bool = True,
+    use_partner_action_synergy: bool = True,
+    partner_hidden_dim: int = 256,
+    partner_synergy_hidden_dim: int = 128,
+    deploy_only: bool = False,
+    map_location: str | torch.device = "cpu",
+) -> tuple[DanKSv5Net, dict[str, Any]]:
+    """Losslessly warmstart a ``shared_partner_hand=True`` model from a standard v5 deploy checkpoint.
+
+    Preserves all base backbone weights identically and guarantees strict zero initialization
+    on the newly added partner residual output projections (exact Step-0 equivalence when
+    ``use_partner_belief_override=False``).
+    """
+    payload = torch.load(Path(path), map_location=map_location, weights_only=True)
+    if payload.get("checkpoint_format") != DEPLOY_CHECKPOINT_FORMAT:
+        raise ValueError(f"Unsupported checkpoint_format: {payload.get('checkpoint_format')!r}")
+    if payload.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError(f"Schema mismatch: {payload.get('schema_version')!r}")
+
+    base_cfg_dict = dict(payload["config"])
+    base_cfg_dict["shared_partner_hand"] = True
+    base_cfg_dict["use_partner_belief_override"] = bool(use_partner_belief_override)
+    base_cfg_dict["use_partner_action_synergy"] = bool(use_partner_action_synergy)
+    base_cfg_dict["partner_hidden_dim"] = int(partner_hidden_dim)
+    base_cfg_dict["partner_synergy_hidden_dim"] = int(partner_synergy_hidden_dim)
+    cfg = ModelConfig.from_dict(base_cfg_dict)
+
+    model = DanKSv5Net(cfg, deploy_only=deploy_only).to(map_location)
+    src_sd = dict(payload["state_dict"])
+    incompatible = model.load_state_dict(src_sd, strict=False)
+    if incompatible.unexpected_keys:
+        raise ValueError(f"Unexpected keys when warmstarting shared model: {incompatible.unexpected_keys[:10]}")
+
+    allowed_missing_prefixes = ("partner_state_encoder.", "partner_synergy_encoder.")
+    if not deploy_only:
+        allowed_missing_prefixes = allowed_missing_prefixes + ("oracle_critic.",)
+    bad_missing = [k for k in incompatible.missing_keys if not k.startswith(allowed_missing_prefixes)]
+    if bad_missing:
+        raise ValueError(f"Missing core backbone keys when warmstarting shared model: {bad_missing[:10]}")
+
+    # Enforce strict zero output projections on newly initialized branches
+    if not any(k.startswith("partner_state_encoder.") for k in src_sd):
+        assert model.partner_state_encoder is not None
+        nn.init.zeros_(model.partner_state_encoder.out_proj.weight)
+        nn.init.zeros_(model.partner_state_encoder.out_proj.bias)
+    if model.partner_synergy_encoder is not None and not any(
+        k.startswith("partner_synergy_encoder.") for k in src_sd
+    ):
+        nn.init.zeros_(model.partner_synergy_encoder.out_proj.weight)
+        nn.init.zeros_(model.partner_synergy_encoder.out_proj.bias)
+
+    return model, dict(payload.get("metadata") or {})
+
+
 def compute_belief_loss(
     belief_dist_logits: Tensor,
     belief_bomb_logits: Tensor,
@@ -1550,8 +1777,9 @@ def compute_belief_loss(
     *,
     dist_weight: float = 1.0,
     bomb_weight: float = 1.0,
+    enemy_only: bool = False,
 ) -> tuple[Tensor, dict[str, Tensor]]:
-    """Conserved 3-seat KL divergence + 15-dim tactical threat BCE loss."""
+    """Conserved 3-seat (or 2-enemy conditional when ``enemy_only=True``) KL + threat BCE loss."""
     promoted = torch.promote_types(belief_dist_logits.dtype, belief_bomb_logits.dtype)
     work_dtype = torch.float32 if promoted in (torch.float16, torch.bfloat16) else promoted
 
@@ -1565,7 +1793,17 @@ def compute_belief_loss(
         z = (dist_w.sum() + bomb_w.sum()) * 0.0
         return z, {"kl_loss": z.detach(), "bce_loss": z.detach(), "total_loss": z.detach()}
 
-    p_sum = p.sum(dim=1, keepdim=True)
+    if enemy_only:
+        dist_w = torch.stack([dist_w[:, 0, :], dist_w[:, 2, :]], dim=1)
+        p = torch.stack([p[:, 0, :], p[:, 2, :]], dim=1)
+        p_sum = p.sum(dim=1, keepdim=True)
+        mask = mask * (p_sum.squeeze(1) > 1e-6).to(dtype=work_dtype)
+        enemy_cols = [0, 2, 3, 5, 6, 8, 9, 11, 12, 14]
+        bomb_w = bomb_w[:, enemy_cols]
+        bombs_t = bombs_t[:, enemy_cols]
+    else:
+        p_sum = p.sum(dim=1, keepdim=True)
+
     p_norm = torch.where(p_sum > 0.0, p / p_sum.clamp(min=1e-12), torch.zeros_like(p))
     log_q = F.log_softmax(dist_w, dim=1)
     pos = p_norm > 0.0
@@ -1594,6 +1832,8 @@ __all__ = [
     "HistoryTransformerEncoderV5",
     "ModelConfig",
     "MultiQueryAttnPoolV5",
+    "PartnerStateResidualEncoderV5",
+    "PartnerSynergyResidualEncoderV5",
     "PolicyHeadV5",
     "PrivilegedOracleCriticV5",
     "PublicForwardOutput",
@@ -1601,7 +1841,9 @@ __all__ = [
     "PublicValueHeadV5",
     "ResMLPBlock",
     "SingleStepAction",
+    "apply_partner_belief_override",
     "compute_belief_loss",
     "forbidden_deploy_prefixes",
     "load_deploy_checkpoint",
+    "load_v5_deploy_into_shared",
 ]

@@ -1033,6 +1033,36 @@ class PPOTrainerV5:
         state_feats, history, flat_actions, offsets = _extract_probe_tensors(
             probe_batch, device=model_device
         )
+        raw_m = _eager_module(model_obj)
+        want_shared = bool(
+            getattr(raw_m.config, "shared_partner_hand", False)
+            or getattr(raw_m.config, "use_partner_belief_override", False)
+        )
+        ps_t: Tensor | None = None
+        pb_t: Tensor | None = None
+        syn_t: Tensor | None = None
+        if want_shared:
+            raw_ps = (
+                probe_batch.partner_state
+                if isinstance(probe_batch, CSRMinibatch)
+                else probe_batch.get("partner_state")
+            )
+            raw_pb = (
+                probe_batch.partner_belief_gt
+                if isinstance(probe_batch, CSRMinibatch)
+                else probe_batch.get("partner_belief_gt")
+            )
+            raw_syn = (
+                probe_batch.action_synergy
+                if isinstance(probe_batch, CSRMinibatch)
+                else probe_batch.get("action_synergy")
+            )
+            if raw_ps is not None:
+                ps_t = torch.as_tensor(raw_ps, dtype=torch.float32, device=model_device)
+            if raw_pb is not None:
+                pb_t = torch.as_tensor(raw_pb, dtype=torch.float32, device=model_device)
+            if raw_syn is not None:
+                syn_t = torch.as_tensor(raw_syn, dtype=torch.float32, device=model_device)
         amp_ctx = (
             torch.amp.autocast(device_type="cuda", dtype=self.amp_torch_dtype)
             if (self.amp_enabled and model_device.type == "cuda")
@@ -1050,6 +1080,9 @@ class PPOTrainerV5:
                         offsets,
                         return_belief=False,
                         detach_v_pub=True,
+                        partner_state=ps_t,
+                        partner_belief_gt=pb_t,
+                        action_synergy=syn_t,
                     )
                 logits_f = pub_out.flat_logits.float()
                 if not bool(torch.isfinite(logits_f).all().item()):
@@ -1189,6 +1222,15 @@ class PPOTrainerV5:
         if c_start < num_steps:
             chunks.append((c_start, num_steps))
 
+        raw_ref_m = _eager_module(self.ref_model)
+        ref_wants_shared = bool(
+            (
+                getattr(raw_ref_m.config, "shared_partner_hand", False)
+                or getattr(raw_ref_m.config, "use_partner_belief_override", False)
+            )
+            and buffer.partner_state is not None
+        )
+
         with torch.no_grad():
             for start, end in chunks:
                 tok_start = int(offsets_np[start])
@@ -1199,6 +1241,21 @@ class PPOTrainerV5:
                     hist_t = gpu_tensors["history"][start:end]  # type: ignore[index]
                     fa_t = gpu_tensors["flat_actions"][tok_start:tok_end]  # type: ignore[index]
                     offs_t = gpu_tensors["offsets"][start : end + 1] - tok_start  # type: ignore[index]
+                    ps_t = (
+                        gpu_tensors["partner_state"][start:end]  # type: ignore[index]
+                        if (ref_wants_shared and gpu_tensors.get("partner_state") is not None)
+                        else None
+                    )
+                    pb_t = (
+                        gpu_tensors["partner_belief_gt"][start:end]  # type: ignore[index]
+                        if (ref_wants_shared and gpu_tensors.get("partner_belief_gt") is not None)
+                        else None
+                    )
+                    syn_t = (
+                        gpu_tensors["action_synergy"][tok_start:tok_end]  # type: ignore[index]
+                        if (ref_wants_shared and gpu_tensors.get("action_synergy") is not None)
+                        else None
+                    )
                 else:
                     st_t = torch.from_numpy(
                         np.ascontiguousarray(buffer.state_feats[start:end])
@@ -1212,6 +1269,27 @@ class PPOTrainerV5:
                     offs_t = torch.from_numpy(
                         np.ascontiguousarray(offsets_np[start : end + 1] - tok_start)
                     ).to(device=self.device, dtype=torch.int64)
+                    ps_t = (
+                        torch.from_numpy(
+                            np.ascontiguousarray(buffer.partner_state[start:end])
+                        ).to(device=self.device, dtype=torch.float32)
+                        if (ref_wants_shared and buffer.partner_state is not None)
+                        else None
+                    )
+                    pb_t = (
+                        torch.from_numpy(
+                            np.ascontiguousarray(buffer.partner_belief_gt[start:end])
+                        ).to(device=self.device, dtype=torch.float32)
+                        if (ref_wants_shared and buffer.partner_belief_gt is not None)
+                        else None
+                    )
+                    syn_t = (
+                        torch.from_numpy(
+                            np.ascontiguousarray(buffer.action_synergy[tok_start:tok_end])
+                        ).to(device=self.device, dtype=torch.float32)
+                        if (ref_wants_shared and buffer.action_synergy is not None)
+                        else None
+                    )
 
                 with self._autocast_context():
                     ref_out = self.ref_model.forward_public(
@@ -1221,6 +1299,9 @@ class PPOTrainerV5:
                         offs_t,
                         return_belief=False,
                         detach_v_pub=True,
+                        partner_state=ps_t,
+                        partner_belief_gt=pb_t,
+                        action_synergy=syn_t,
                     )
                 ref_logits_f = ref_out.flat_logits.float()
                 logits_finite = logits_finite & torch.isfinite(ref_logits_f).all()
@@ -1887,6 +1968,9 @@ class PPOTrainerV5:
                                 mb.offsets,
                                 return_belief=(want_belief and not self.config.detach_belief_input),
                                 detach_v_pub=bool(self.config.detach_v_pub),
+                                partner_state=mb.partner_state,
+                                partner_belief_gt=mb.partner_belief_gt,
+                                action_synergy=mb.action_synergy,
                             )
                             v_pub_pred = pub_out.v_pub
                             if want_belief:
@@ -2034,6 +2118,11 @@ class PPOTrainerV5:
                                         assert self.ref_model is not None
                                         with torch.no_grad():
                                             with self._autocast_context():
+                                                raw_ref_fb = _eager_module(self.ref_model)
+                                                ref_fb_shared = bool(
+                                                    getattr(raw_ref_fb.config, "shared_partner_hand", False)
+                                                    or getattr(raw_ref_fb.config, "use_partner_belief_override", False)
+                                                )
                                                 ref_out = self.ref_model.forward_public(
                                                     mb.state_feats,
                                                     mb.history,
@@ -2041,6 +2130,9 @@ class PPOTrainerV5:
                                                     mb.offsets,
                                                     return_belief=False,
                                                     detach_v_pub=True,
+                                                    partner_state=(mb.partner_state if ref_fb_shared else None),
+                                                    partner_belief_gt=(mb.partner_belief_gt if ref_fb_shared else None),
+                                                    action_synergy=(mb.action_synergy if ref_fb_shared else None),
                                                 )
                                             ref_logits_f = ref_out.flat_logits.float()
                                             layer2_finite = (
@@ -2162,6 +2254,10 @@ class PPOTrainerV5:
                                 mb.belief_bombs,
                                 dist_weight=float(self.config.belief_dist_weight),
                                 bomb_weight=float(self.config.belief_bomb_weight),
+                                enemy_only=bool(
+                                    getattr(self._raw_model.config, "use_partner_belief_override", False)
+                                    and mb.partner_belief_gt is not None
+                                ),
                             )
                             layer2_finite = layer2_finite & torch.isfinite(belief_loss_t)
                             layer2_checks.append(("belief_loss", belief_loss_t))

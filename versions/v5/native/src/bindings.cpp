@@ -249,6 +249,56 @@ void table_encode_belief_into(
     encode_belief_targets(table, static_cast<uint8_t>(seat), dist_ptr, mask_ptr, bombs_ptr);
 }
 
+void table_encode_shared_partner_into(
+    const FastTable& table,
+    int seat,
+    const py::object& out_partner_state,
+    const py::object& out_partner_belief,
+    const py::object& out_action_synergy
+) {
+    check_range(seat, 0, 3, "seat");
+    float* ps_ptr = nullptr;
+    py::array ps_arr;
+    if (!out_partner_state.is_none()) {
+        if (!py::isinstance<py::array>(out_partner_state)) {
+            throw py::value_error("out_partner_state must be None or float32 ndarray [132]");
+        }
+        ps_arr = py::reinterpret_borrow<py::array>(out_partner_state);
+        ps_ptr = require_output_ptr<float>(
+            ps_arr, "out_partner_state", {static_cast<py::ssize_t>(PARTNER_STATE_DIM)}
+        );
+    }
+    float* pb_ptr = nullptr;
+    py::array pb_arr;
+    if (!out_partner_belief.is_none()) {
+        if (!py::isinstance<py::array>(out_partner_belief)) {
+            throw py::value_error("out_partner_belief must be None or float32 ndarray [21]");
+        }
+        pb_arr = py::reinterpret_borrow<py::array>(out_partner_belief);
+        pb_ptr = require_output_ptr<float>(
+            pb_arr, "out_partner_belief", {static_cast<py::ssize_t>(PARTNER_BELIEF_GT_DIM)}
+        );
+    }
+    float* syn_ptr = nullptr;
+    py::array syn_arr;
+    if (!out_action_synergy.is_none()) {
+        if (seat != static_cast<int>(table.current_seat)) {
+            throw py::value_error(
+                "encode_shared_partner_into: seat must match table.current_seat when out_action_synergy is provided"
+            );
+        }
+        if (!py::isinstance<py::array>(out_action_synergy)) {
+            throw py::value_error("out_action_synergy must be None or float32 ndarray [N, 16]");
+        }
+        syn_arr = py::reinterpret_borrow<py::array>(out_action_synergy);
+        const py::ssize_t n_act = static_cast<py::ssize_t>(table.legal_actions.size());
+        syn_ptr = require_output_ptr<float>(
+            syn_arr, "out_action_synergy", {n_act, static_cast<py::ssize_t>(PARTNER_SYNERGY_DIM)}
+        );
+    }
+    encode_shared_partner_features(table, static_cast<uint8_t>(seat), ps_ptr, pb_ptr, syn_ptr);
+}
+
 void py_encode_public_state_raw_into(
     int my_seat,
     int lvl_idx,
@@ -1183,6 +1233,11 @@ EpisodeSpec episode_spec_from_py(const py::handle& obj) {
         check_range(v, 0, 15, "record_seat_mask");
         sp.record_seat_mask = static_cast<uint8_t>(v);
     }
+    if (d.contains("team_shared_mask")) {
+        const int v = d["team_shared_mask"].cast<int>();
+        check_range(v, 0, 3, "team_shared_mask");
+        sp.team_shared_mask = static_cast<uint8_t>(v);
+    }
     if (d.contains("pfsp_entry_idx")) {
         sp.pfsp_entry_idx = d["pfsp_entry_idx"].cast<int32_t>();
     }
@@ -1248,6 +1303,7 @@ py::dict episode_summary_to_py(const EpisodeSummary& s) {
     d["opponent_bucket"] = static_cast<int>(s.opponent_bucket);
     d["is_vaccine"] = static_cast<bool>(s.is_vaccine != 0);
     d["record_seat_mask"] = static_cast<int>(s.record_seat_mask);
+    d["team_shared_mask"] = static_cast<int>(s.team_shared_mask);
     d["pfsp_entry_idx"] = static_cast<int>(s.pfsp_entry_idx);
     d["steps"] = static_cast<int>(s.steps);
     d["recorded_trajs"] = static_cast<int>(s.recorded_trajs);
@@ -1295,7 +1351,10 @@ PollResult pool_poll_next_bucket(
     py::array fable_offsets,
     const py::object& fable_sem_keys,
     int min_batch,
-    int max_wait_us
+    int max_wait_us,
+    const py::object& v5_partner_state,
+    const py::object& v5_partner_belief,
+    const py::object& v5_action_synergy
 ) {
     float* v5_state_ptr = require_output_ptr<float>(
         v5_state, "v5_state", {static_cast<py::ssize_t>(-1), static_cast<py::ssize_t>(STATE_DIM)}
@@ -1373,11 +1432,48 @@ PollResult pool_poll_next_bucket(
         throw py::value_error("Buffer dimension exceeds int32 maximum");
     }
 
+    float* v5_ps_ptr = nullptr;
+    py::array v5_ps_arr;
+    if (!v5_partner_state.is_none()) {
+        if (!py::isinstance<py::array>(v5_partner_state)) {
+            throw py::value_error("v5_partner_state must be None or a 2-D float32 ndarray");
+        }
+        v5_ps_arr = py::reinterpret_borrow<py::array>(v5_partner_state);
+        v5_ps_ptr = require_output_ptr<float>(
+            v5_ps_arr, "v5_partner_state", {v5_max_b, static_cast<py::ssize_t>(PARTNER_STATE_DIM)}
+        );
+    }
+    float* v5_pb_ptr = nullptr;
+    py::array v5_pb_arr;
+    if (!v5_partner_belief.is_none()) {
+        if (!py::isinstance<py::array>(v5_partner_belief)) {
+            throw py::value_error("v5_partner_belief must be None or a 2-D float32 ndarray");
+        }
+        v5_pb_arr = py::reinterpret_borrow<py::array>(v5_partner_belief);
+        v5_pb_ptr = require_output_ptr<float>(
+            v5_pb_arr, "v5_partner_belief", {v5_max_b, static_cast<py::ssize_t>(PARTNER_BELIEF_GT_DIM)}
+        );
+    }
+    float* v5_syn_ptr = nullptr;
+    py::array v5_syn_arr;
+    if (!v5_action_synergy.is_none()) {
+        if (!py::isinstance<py::array>(v5_action_synergy)) {
+            throw py::value_error("v5_action_synergy must be None or a 2-D float32 ndarray");
+        }
+        v5_syn_arr = py::reinterpret_borrow<py::array>(v5_action_synergy);
+        v5_syn_ptr = require_output_ptr<float>(
+            v5_syn_arr, "v5_action_synergy", {v5_max_a, static_cast<py::ssize_t>(PARTNER_SYNERGY_DIM)}
+        );
+    }
+
     PollOutputBuffers out{};
     out.v5_state = v5_state_ptr;
     out.v5_hist = v5_hist_ptr;
     out.v5_actions = v5_actions_ptr;
     out.v5_offsets = v5_offsets_ptr;
+    out.v5_partner_state = v5_ps_ptr;
+    out.v5_partner_belief = v5_pb_ptr;
+    out.v5_action_synergy = v5_syn_ptr;
     out.v5_max_batch = static_cast<int32_t>(v5_max_b);
     out.v5_max_actions = static_cast<int32_t>(v5_max_a);
 
@@ -1517,6 +1613,24 @@ py::tuple pool_drain_completed_rollout(VectorizedEnvPool& self) {
         std::move(data.belief_bombs),
         {total_t, static_cast<py::ssize_t>(BELIEF_BOMB_DIM)}
     );
+    packed["step_idx"] = vector_to_numpy_zero_copy<int32_t>(
+        std::move(data.step_idx),
+        {total_t}
+    );
+    if (!data.partner_state.empty()) {
+        packed["partner_state"] = vector_to_numpy_zero_copy<float>(
+            std::move(data.partner_state),
+            {total_t, static_cast<py::ssize_t>(PARTNER_STATE_DIM)}
+        );
+        packed["partner_belief_gt"] = vector_to_numpy_zero_copy<float>(
+            std::move(data.partner_belief_gt),
+            {total_t, static_cast<py::ssize_t>(PARTNER_BELIEF_GT_DIM)}
+        );
+        packed["action_synergy"] = vector_to_numpy_zero_copy<float>(
+            std::move(data.action_synergy),
+            {total_a, static_cast<py::ssize_t>(PARTNER_SYNERGY_DIM)}
+        );
+    }
     return py::make_tuple(std::move(packed), std::move(summaries));
 }
 
@@ -1543,7 +1657,12 @@ PYBIND11_MODULE(_danks_v5_cpp, m) {
 
     m.attr("SCHEMA_VERSION") = danks_v5::SCHEMA_VERSION;
     m.attr("SCHEMA_SHA256") = danks_v5::SCHEMA_SHA256;
+    m.attr("SHARED_SCHEMA_VERSION") = danks_v5::SHARED_SCHEMA_VERSION;
+    m.attr("SHARED_SCHEMA_SHA256") = danks_v5::SHARED_SCHEMA_SHA256;
     m.attr("STATE_DIM") = danks_v5::STATE_DIM;
+    m.attr("PARTNER_STATE_DIM") = danks_v5::PARTNER_STATE_DIM;
+    m.attr("PARTNER_BELIEF_GT_DIM") = danks_v5::PARTNER_BELIEF_GT_DIM;
+    m.attr("PARTNER_SYNERGY_DIM") = danks_v5::PARTNER_SYNERGY_DIM;
     m.attr("HISTORY_LEN") = danks_v5::HISTORY_LEN;
     m.attr("HISTORY_DIM") = danks_v5::HISTORY_DIM;
     m.attr("ACTION_DIM") = danks_v5::ACTION_DIM;
@@ -1707,6 +1826,14 @@ PYBIND11_MODULE(_danks_v5_cpp, m) {
             py::arg("partner_mode"),
             py::arg("state_vec"),
             py::arg("out_full")
+        )
+        .def(
+            "encode_shared_partner_into",
+            &table_encode_shared_partner_into,
+            py::arg("seat"),
+            py::arg("out_partner_state") = py::none(),
+            py::arg("out_partner_belief") = py::none(),
+            py::arg("out_action_synergy") = py::none()
         )
         .def(
             "encode_belief_into",
@@ -1925,7 +2052,8 @@ PYBIND11_MODULE(_danks_v5_cpp, m) {
                 int32_t pfsp_entry_idx,
                 const py::object& seat_slot_id,
                 const py::object& seat_temp,
-                const py::object& dealt_hands
+                const py::object& dealt_hands,
+                int team_shared_mask
             ) {
                 check_range(level_opt, -1, NUM_LEVELS - 1, "level_opt");
                 check_range(fp_opt, -1, 3, "fp_opt");
@@ -1935,6 +2063,7 @@ PYBIND11_MODULE(_danks_v5_cpp, m) {
                 check_range(opponent_bucket, 0, NUM_OPPONENT_BUCKETS - 1, "opponent_bucket");
                 check_range(is_vaccine, 0, 1, "is_vaccine");
                 check_range(record_seat_mask, 0, 15, "record_seat_mask");
+                check_range(team_shared_mask, 0, 3, "team_shared_mask");
                 EpisodeSpec sp{};
                 sp.episode_id = episode_id;
                 sp.seed = seed;
@@ -1946,6 +2075,7 @@ PYBIND11_MODULE(_danks_v5_cpp, m) {
                 sp.opponent_bucket = static_cast<uint8_t>(opponent_bucket);
                 sp.is_vaccine = static_cast<uint8_t>(is_vaccine);
                 sp.record_seat_mask = static_cast<uint8_t>(record_seat_mask);
+                sp.team_shared_mask = static_cast<uint8_t>(team_shared_mask);
                 sp.pfsp_entry_idx = pfsp_entry_idx;
                 if (!seat_slot_id.is_none()) {
                     set_spec_seat_slot_id(sp, seat_slot_id);
@@ -1971,7 +2101,8 @@ PYBIND11_MODULE(_danks_v5_cpp, m) {
             py::arg("pfsp_entry_idx") = -1,
             py::arg("seat_slot_id") = py::none(),
             py::arg("seat_temp") = py::none(),
-            py::arg("dealt_hands") = py::none()
+            py::arg("dealt_hands") = py::none(),
+            py::arg("team_shared_mask") = 0
         )
         .def_readwrite("episode_id", &EpisodeSpec::episode_id)
         .def_readwrite("seed", &EpisodeSpec::seed)
@@ -2037,6 +2168,14 @@ PYBIND11_MODULE(_danks_v5_cpp, m) {
             [](EpisodeSpec& s, int v) {
                 check_range(v, 0, 15, "record_seat_mask");
                 s.record_seat_mask = static_cast<uint8_t>(v);
+            }
+        )
+        .def_property(
+            "team_shared_mask",
+            [](const EpisodeSpec& s) { return static_cast<int>(s.team_shared_mask); },
+            [](EpisodeSpec& s, int v) {
+                check_range(v, 0, 3, "team_shared_mask");
+                s.team_shared_mask = static_cast<uint8_t>(v);
             }
         )
         .def_readwrite("pfsp_entry_idx", &EpisodeSpec::pfsp_entry_idx)
@@ -2147,7 +2286,10 @@ PYBIND11_MODULE(_danks_v5_cpp, m) {
             py::arg("fable_offsets"),
             py::arg("fable_sem_keys") = py::none(),
             py::arg("min_batch") = 64,
-            py::arg("max_wait_us") = 300
+            py::arg("max_wait_us") = 300,
+            py::arg("v5_partner_state") = py::none(),
+            py::arg("v5_partner_belief") = py::none(),
+            py::arg("v5_action_synergy") = py::none()
         )
         .def(
             "submit_actions",

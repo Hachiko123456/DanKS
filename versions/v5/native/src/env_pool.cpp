@@ -113,6 +113,7 @@ void backfill_and_commit_episode(
     summary.opponent_bucket = spec.opponent_bucket;
     summary.is_vaccine = spec.is_vaccine;
     summary.record_seat_mask = spec.record_seat_mask;
+    summary.team_shared_mask = spec.team_shared_mask;
     summary.pfsp_entry_idx = spec.pfsp_entry_idx;
     summary.steps = static_cast<int32_t>(table.step_count);
     summary.n1_short_circuits = ep_n1_short_circuits;
@@ -369,6 +370,9 @@ void VectorizedEnvPool::process_env(int32_t env_id) {
             const bool is_rec =
                 ((env.spec.record_seat_mask & static_cast<uint8_t>(1u << seat)) != 0) &&
                 (slot_id != SLOT_FABLEDAN);
+            const bool has_shared =
+                (((env.spec.team_shared_mask >> (seat & 1u)) & 1u) != 0) &&
+                (slot_id != SLOT_FABLEDAN);
 
             if (n_act == 1) {
                 if (is_rec) {
@@ -377,7 +381,11 @@ void VectorizedEnvPool::process_env(int32_t env_id) {
                         seat,
                         env.spec.partner_mode,
                         0,
-                        0.0f
+                        0.0f,
+                        nullptr,
+                        nullptr,
+                        nullptr,
+                        has_shared
                     );
                 }
                 ++env.ep_n1_short_circuits;
@@ -391,6 +399,9 @@ void VectorizedEnvPool::process_env(int32_t env_id) {
             env.staged_slot_id = slot_id;
             env.staged_recorded = is_rec;
             env.staged_temp = env.spec.seat_temp[seat];
+            env.staged_partner_state_ptr = nullptr;
+            env.staged_partner_belief_ptr = nullptr;
+            env.staged_action_synergy_ptr = nullptr;
 
             if (slot_id == SLOT_FABLEDAN) {
                 encode_fabledan_table(env.table, seat, env.fable_scratch);
@@ -410,6 +421,9 @@ void VectorizedEnvPool::process_env(int32_t env_id) {
                     float* sp = nullptr;
                     float* hp = nullptr;
                     float* ap = nullptr;
+                    float* psp = nullptr;
+                    float* pbp = nullptr;
+                    float* synp = nullptr;
                     env.seat_trajs[seat].append_from_table(
                         env.table,
                         seat,
@@ -418,11 +432,18 @@ void VectorizedEnvPool::process_env(int32_t env_id) {
                         0.0f,
                         &sp,
                         &hp,
-                        &ap
+                        &ap,
+                        has_shared,
+                        &psp,
+                        &pbp,
+                        &synp
                     );
                     env.staged_state_ptr = sp;
                     env.staged_hist_ptr = hp;
                     env.staged_actions_ptr = ap;
+                    env.staged_partner_state_ptr = psp;
+                    env.staged_partner_belief_ptr = pbp;
+                    env.staged_action_synergy_ptr = synp;
                 } else {
                     env.nonrec_actions.resize(
                         static_cast<size_t>(n_act) * static_cast<size_t>(ACTION_DIM)
@@ -432,6 +453,21 @@ void VectorizedEnvPool::process_env(int32_t env_id) {
                     env.staged_state_ptr = env.nonrec_state;
                     env.staged_hist_ptr = env.nonrec_hist;
                     env.staged_actions_ptr = env.nonrec_actions.data();
+                    if (has_shared) {
+                        env.nonrec_action_synergy.resize(
+                            static_cast<size_t>(n_act) * static_cast<size_t>(PARTNER_SYNERGY_DIM)
+                        );
+                        encode_shared_partner_features(
+                            env.table,
+                            seat,
+                            env.nonrec_partner_state,
+                            env.nonrec_partner_belief,
+                            env.nonrec_action_synergy.data()
+                        );
+                        env.staged_partner_state_ptr = env.nonrec_partner_state;
+                        env.staged_partner_belief_ptr = env.nonrec_partner_belief;
+                        env.staged_action_synergy_ptr = env.nonrec_action_synergy.data();
+                    }
                 }
             }
 
@@ -780,6 +816,30 @@ PollResult VectorizedEnvPool::poll_next_bucket(
                     env.staged_actions_ptr,
                     static_cast<size_t>(n_act) * static_cast<size_t>(ACTION_DIM) * sizeof(float)
                 );
+            }
+            if (out.v5_partner_state != nullptr) {
+                float* dst = out.v5_partner_state + static_cast<size_t>(i) * static_cast<size_t>(PARTNER_STATE_DIM);
+                if (env.staged_partner_state_ptr != nullptr) {
+                    std::memcpy(dst, env.staged_partner_state_ptr, static_cast<size_t>(PARTNER_STATE_DIM) * sizeof(float));
+                } else {
+                    std::memset(dst, 0, static_cast<size_t>(PARTNER_STATE_DIM) * sizeof(float));
+                }
+            }
+            if (out.v5_partner_belief != nullptr) {
+                float* dst = out.v5_partner_belief + static_cast<size_t>(i) * static_cast<size_t>(PARTNER_BELIEF_GT_DIM);
+                if (env.staged_partner_belief_ptr != nullptr) {
+                    std::memcpy(dst, env.staged_partner_belief_ptr, static_cast<size_t>(PARTNER_BELIEF_GT_DIM) * sizeof(float));
+                } else {
+                    std::memset(dst, 0, static_cast<size_t>(PARTNER_BELIEF_GT_DIM) * sizeof(float));
+                }
+            }
+            if (out.v5_action_synergy != nullptr && n_act > 0) {
+                float* dst = out.v5_action_synergy + static_cast<size_t>(act_cursor) * static_cast<size_t>(PARTNER_SYNERGY_DIM);
+                if (env.staged_action_synergy_ptr != nullptr) {
+                    std::memcpy(dst, env.staged_action_synergy_ptr, static_cast<size_t>(n_act) * static_cast<size_t>(PARTNER_SYNERGY_DIM) * sizeof(float));
+                } else {
+                    std::memset(dst, 0, static_cast<size_t>(n_act) * static_cast<size_t>(PARTNER_SYNERGY_DIM) * sizeof(float));
+                }
             }
             act_cursor += static_cast<int64_t>(n_act);
             out.v5_offsets[i + 1] = act_cursor;

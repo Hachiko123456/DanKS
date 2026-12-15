@@ -1,6 +1,7 @@
 // Zero-heap in-place C++20 Schema v3 feature encoders for DanKS v5.0.
 // Exact numerical parity (< 1e-6) with DanKS_v5/core/features.py.
 #include "danks_v5/feature_encoder.hpp"
+#include "danks_v5/move_gen.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1574,6 +1575,624 @@ void encode_belief_targets(
     }
 
     write_belief_normalized(counts, unseen_total, out_dist_3x16, out_mask_16);
+}
+
+namespace {
+
+inline constexpr uint8_t SP_WINDOWS_LOCAL[12][3] = {
+    {12, 0, 1}, {0, 1, 2}, {1, 2, 3}, {2, 3, 4},
+    {3, 4, 5}, {4, 5, 6}, {5, 6, 7}, {6, 7, 8},
+    {7, 8, 9}, {8, 9, 10}, {9, 10, 11}, {10, 11, 12},
+};
+
+inline constexpr uint8_t ST_WINDOWS_LOCAL[13][2] = {
+    {12, 0}, {0, 1}, {1, 2}, {2, 3}, {3, 4}, {4, 5}, {5, 6},
+    {6, 7}, {7, 8}, {8, 9}, {9, 10}, {10, 11}, {11, 12},
+};
+
+struct HandStructMetrics {
+    float est_turns = 0.0f;
+    int stranded_low_singles = 0;
+    int nat_straights = 0;
+    int tp_feas = 0;
+    int total_bombs_sf = 0;
+    int max_bomb_tier = 0;
+    double open_strength = 0.0;
+};
+
+inline HandStructMetrics compute_hand_struct_metrics(
+    const HandState& h,
+    uint8_t lvl_idx
+) noexcept {
+    HandStructMetrics m{};
+    if (h.total == 0) {
+        return m;
+    }
+    const int w = static_cast<int>(h.wild_cnt);
+    const int bj = static_cast<int>(h.bj_cnt);
+    const int rj = static_cast<int>(h.rj_cnt);
+
+    const HandTurnEstimate hte =
+        estimate_hand_turns(h.nat_rank_cnt, bj, rj, w, static_cast<int>(h.total), lvl_idx);
+    m.est_turns = hte.est_turns;
+    m.stranded_low_singles = hte.stranded_low_singles;
+    m.nat_straights = hte.nat_straights_extracted;
+
+    int nat4 = 0, nat5 = 0, nat6p = 0, triples_cnt = 0, pairs_cnt = 0;
+    bool has_wild_5p = false, has_wild_4p = false;
+    for (int r = 0; r < NUM_LEVELS; ++r) {
+        const int rc = static_cast<int>(h.nat_rank_cnt[r]);
+        if (rc == 2) ++pairs_cnt;
+        else if (rc == 3) ++triples_cnt;
+        else if (rc == 4) ++nat4;
+        else if (rc == 5) ++nat5;
+        else if (rc >= 6) ++nat6p;
+        if (rc > 0) {
+            if (rc + w >= 5) has_wild_5p = true;
+            if (rc + w >= 4) has_wild_4p = true;
+        }
+    }
+    const int has_fk = (bj == 2 && rj == 2) ? 1 : 0;
+
+    int nat_sf = 0, feas_sf = 0;
+    for (int s = 0; s < 4; ++s) {
+        const uint16_t sm = h.suit_mask[s];
+        for (int win = 0; win < 10; ++win) {
+            const int pc = std::popcount(static_cast<uint16_t>(sm & FLUSH_WINDOW_MASK[win]));
+            if (pc >= 5) ++nat_sf;
+            if (pc + w >= 5) ++feas_sf;
+        }
+    }
+
+    m.tp_feas = std::min(triples_cnt + w, pairs_cnt + triples_cnt);
+    if (has_fk != 0) m.max_bomb_tier = 5;
+    else if (nat6p > 0) m.max_bomb_tier = 4;
+    else if (feas_sf > 0) m.max_bomb_tier = 3;
+    else if (nat5 > 0 || has_wild_5p) m.max_bomb_tier = 2;
+    else if (nat4 > 0 || has_wild_4p) m.max_bomb_tier = 1;
+
+    const int eff_rj = (has_fk != 0) ? 0 : rj;
+    const int eff_bj = (has_fk != 0) ? 0 : bj;
+    const bool no_top_ctrl = (rj + bj + w == 0);
+    const int plain_lvl = (h.nat_rank_cnt[lvl_idx] < 4) ? static_cast<int>(h.nat_rank_cnt[lvl_idx]) : 0;
+    const double loose_low = std::max(0.0, static_cast<double>(hte.stranded_low_singles) - static_cast<double>(w));
+    const double excess_singles = std::max(0.0, loose_low - 4.0);
+    m.open_strength =
+        3.8 * static_cast<double>(has_fk)
+        + 1.6 * static_cast<double>(w)
+        + 0.9 * static_cast<double>(eff_rj)
+        + 0.45 * static_cast<double>(eff_bj)
+        + (nat_sf > 0 ? 2.5 : 0.0)
+        + 1.7 * static_cast<double>(nat4)
+        + 2.8 * static_cast<double>(nat5)
+        + 3.8 * static_cast<double>(nat6p)
+        + 0.45 * static_cast<double>(plain_lvl)
+        - 0.35 * excess_singles
+        - (no_top_ctrl ? 0.50 : 0.0);
+
+    m.total_bombs_sf = nat4 + nat5 + nat6p + has_fk + (feas_sf > 0 ? 1 : 0);
+    return m;
+}
+
+inline int action_bomb_tier_from_meta(uint8_t kind, uint8_t size) noexcept {
+    if (kind == KIND_FOUR_KINGS_IDX) return 5;
+    if (kind == KIND_STRAIGHT_FLUSH_IDX) return 3;
+    if (kind == KIND_BOMB_IDX) {
+        if (size >= 6) return 4;
+        if (size == 5) return 2;
+        return 1;
+    }
+    return 0;
+}
+
+}  // namespace
+
+void encode_shared_partner_features(
+    const FastTable& table,
+    uint8_t seat,
+    float* out_partner_state_132,
+    float* out_partner_belief_21,
+    float* out_action_synergy_Nx16
+) noexcept {
+    const uint8_t lvl_idx = table.lvl_idx;
+    const uint8_t w_idx = wild_card_idx(lvl_idx);
+    const int abs_self = abs_seat_from_rel(seat, 0);
+    const int abs_next = abs_seat_from_rel(seat, 1);
+    const int abs_part = abs_seat_from_rel(seat, 2);
+    const int abs_prev = abs_seat_from_rel(seat, 3);
+
+    const HandState& my_h = table.hands[abs_self];
+    const HandState& part_h = table.hands[abs_part];
+    const HandState& next_h = table.hands[abs_next];
+    const HandState& prev_h = table.hands[abs_prev];
+
+    // 1. Exact partner belief ground-truth [21]: 16 category fractions + 5 threats
+    if (out_partner_belief_21 != nullptr) {
+        std::memset(out_partner_belief_21, 0, static_cast<size_t>(PARTNER_BELIEF_GT_DIM) * sizeof(float));
+        int part_cat[BELIEF_CATS]{};
+        int unseen_cat[BELIEF_CATS]{};
+        for (int r = 0; r < NUM_LEVELS; ++r) {
+            part_cat[r] = static_cast<int>(part_h.nat_rank_cnt[r]);
+            unseen_cat[r] = part_cat[r]
+                + static_cast<int>(next_h.nat_rank_cnt[r])
+                + static_cast<int>(prev_h.nat_rank_cnt[r]);
+        }
+        part_cat[13] = static_cast<int>(part_h.wild_cnt);
+        unseen_cat[13] = part_cat[13] + static_cast<int>(next_h.wild_cnt) + static_cast<int>(prev_h.wild_cnt);
+        part_cat[14] = static_cast<int>(part_h.bj_cnt);
+        unseen_cat[14] = part_cat[14] + static_cast<int>(next_h.bj_cnt) + static_cast<int>(prev_h.bj_cnt);
+        part_cat[15] = static_cast<int>(part_h.rj_cnt);
+        unseen_cat[15] = part_cat[15] + static_cast<int>(next_h.rj_cnt) + static_cast<int>(prev_h.rj_cnt);
+
+        for (int c = 0; c < BELIEF_CATS; ++c) {
+            if (unseen_cat[c] > 0) {
+                out_partner_belief_21[PARTNER_BELIEF_OFFSET_CAT_FRAC + c] =
+                    static_cast<float>(part_cat[c]) / static_cast<float>(unseen_cat[c]);
+            }
+        }
+        float tmp_bombs_15[BELIEF_BOMB_DIM]{};
+        write_belief_seat_threats(
+            part_h.nat_rank_cnt,
+            part_h.suit_mask,
+            static_cast<int>(part_h.wild_cnt),
+            static_cast<int>(part_h.bj_cnt),
+            static_cast<int>(part_h.rj_cnt),
+            static_cast<int>(part_h.total),
+            lvl_idx,
+            1,
+            tmp_bombs_15
+        );
+        for (int t = 0; t < 5; ++t) {
+            out_partner_belief_21[PARTNER_BELIEF_OFFSET_THREATS + t] = tmp_bombs_15[t * BELIEF_SEATS + 1];
+        }
+    }
+
+    if (out_partner_state_132 == nullptr && out_action_synergy_Nx16 == nullptr) {
+        return;
+    }
+
+    // 2. Partner & Self structural metrics + Opponent unseen pool bounds
+    const HandStructMetrics my_m = compute_hand_struct_metrics(my_h, lvl_idx);
+    const HandStructMetrics part_m = compute_hand_struct_metrics(part_h, lvl_idx);
+    const bool part_active = (part_h.total > 0);
+
+    // Build exact opp_unseen (next_h + prev_h)
+    uint8_t opp_nat_rank[NUM_LEVELS]{};
+    uint16_t opp_suit_mask[4]{};
+    int opp_wild = static_cast<int>(next_h.wild_cnt) + static_cast<int>(prev_h.wild_cnt);
+    int opp_bj = static_cast<int>(next_h.bj_cnt) + static_cast<int>(prev_h.bj_cnt);
+    int opp_rj = static_cast<int>(next_h.rj_cnt) + static_cast<int>(prev_h.rj_cnt);
+    for (int s = 0; s < 4; ++s) {
+        uint16_t sm = 0;
+        const int base = s * NUM_LEVELS;
+        for (int r = 0; r < NUM_LEVELS; ++r) {
+            const int cid = base + r;
+            const int cnt = static_cast<int>(next_h.cnt[cid]) + static_cast<int>(prev_h.cnt[cid]);
+            if (cnt > 0 && cid != static_cast<int>(w_idx)) {
+                opp_nat_rank[r] = static_cast<uint8_t>(opp_nat_rank[r] + cnt);
+                sm |= static_cast<uint16_t>(1u << r);
+            }
+        }
+        opp_suit_mask[s] = sm;
+    }
+
+    // Opp level-aligned rank counts [15] and suffix higher counts [15]
+    int opp_lvl_rank_cnt[15]{};
+    for (int r = 0; r < NUM_LEVELS; ++r) {
+        opp_lvl_rank_cnt[LEVEL_RANK_STRENGTH[lvl_idx][r]] += static_cast<int>(opp_nat_rank[r]);
+    }
+    opp_lvl_rank_cnt[12] += opp_wild;
+    opp_lvl_rank_cnt[13] = opp_bj;
+    opp_lvl_rank_cnt[14] = opp_rj;
+
+    int opp_higher_by_lvl_rank[15]{};
+    int run_hi = 0;
+    for (int s = 14; s >= 0; --s) {
+        opp_higher_by_lvl_rank[s] = run_hi;
+        run_hi += opp_lvl_rank_cnt[s];
+    }
+    int opp_higher_by_nat_rank[NUM_LEVELS]{};
+    int run_nat_hi = 0;
+    for (int r = NUM_LEVELS - 1; r >= 0; --r) {
+        opp_higher_by_nat_rank[r] = (r == ACE_RANK_IDX) ? 0 : (run_nat_hi + opp_wild);
+        run_nat_hi += static_cast<int>(opp_nat_rank[r]);
+    }
+
+    // Opp deterministic max possible bomb tier & alive SF windows
+    const bool opp_can_fk = (opp_bj == 2 && opp_rj == 2);
+    int opp_alive_sf = 0;
+    for (int s = 0; s < 4; ++s) {
+        const uint16_t sm = opp_suit_mask[s];
+        for (int win = 0; win < 10; ++win) {
+            if (std::popcount(static_cast<uint16_t>(sm & FLUSH_WINDOW_MASK[win])) + opp_wild >= 5) {
+                ++opp_alive_sf;
+            }
+        }
+    }
+    int opp_max_rank_bomb = 0;
+    for (int r = 0; r < NUM_LEVELS; ++r) {
+        const int rc = static_cast<int>(opp_nat_rank[r]);
+        if (rc > 0) {
+            const int tot = rc + opp_wild;
+            if (tot > opp_max_rank_bomb) {
+                opp_max_rank_bomb = tot;
+            }
+        }
+    }
+    int opp_max_bomb_tier = 0;
+    if (opp_can_fk) opp_max_bomb_tier = 5;
+    else if (opp_max_rank_bomb >= 6) opp_max_bomb_tier = 4;
+    else if (opp_alive_sf > 0) opp_max_bomb_tier = 3;
+    else if (opp_max_rank_bomb >= 5) opp_max_bomb_tier = 2;
+    else if (opp_max_rank_bomb >= 4) opp_max_bomb_tier = 1;
+
+    // 3. Partner per-kind non-bomb strength bitmasks + bomb key range + exact 1-turn finish moves
+    uint16_t part_kind_mask[8]{};  // indexed by kind 1..7 (bit = strength in 0..14)
+    uint32_t part_min_bomb_key = 0xFFFFFFFFu;
+    uint32_t part_max_bomb_key = 0u;
+    bool part_has_any_bomb = false;
+
+    if (part_active) {
+        const int pw = static_cast<int>(part_h.wild_cnt);
+        uint16_t part_nat_mask = 0;
+        for (int r = 0; r < NUM_LEVELS; ++r) {
+            const int rc = static_cast<int>(part_h.nat_rank_cnt[r]);
+            const int ls = static_cast<int>(LEVEL_RANK_STRENGTH[lvl_idx][r]);
+            if (rc > 0) {
+                part_nat_mask |= static_cast<uint16_t>(1u << r);
+                part_kind_mask[KIND_SINGLE_IDX] |= static_cast<uint16_t>(1u << ls);
+            }
+            if (rc + pw >= 2 && (rc > 0 || r == static_cast<int>(lvl_idx))) {
+                part_kind_mask[KIND_PAIR_IDX] |= static_cast<uint16_t>(1u << ls);
+            }
+            if (rc + pw >= 3 && (rc > 0 || pw >= 3)) {
+                part_kind_mask[KIND_TRIPLE_IDX] |= static_cast<uint16_t>(1u << ls);
+                // Check if another rank can form a pair using remaining wilds
+                const int need_t = (3 > rc) ? (3 - rc) : 0;
+                const int rem_w = pw - need_t;
+                bool has_pair_kick = (part_h.bj_cnt >= 2 || part_h.rj_cnt >= 2);
+                for (int rp = 0; rp < NUM_LEVELS && !has_pair_kick; ++rp) {
+                    if (rp == r) continue;
+                    const int cp = static_cast<int>(part_h.nat_rank_cnt[rp]);
+                    if (cp >= 2 || (cp >= 1 && rem_w >= 1) || (rem_w >= 2)) {
+                        has_pair_kick = true;
+                    }
+                }
+                if (has_pair_kick) {
+                    part_kind_mask[KIND_TRIPLE_PLUS_IDX] |= static_cast<uint16_t>(1u << ls);
+                }
+            }
+            if (rc > 0 && rc + pw >= 4) {
+                const int max_sz = std::min(10, rc + pw);
+                for (int sz = 4; sz <= max_sz; ++sz) {
+                    const uint32_t bk = bomb_beat_key(KIND_BOMB_IDX, static_cast<uint8_t>(sz), static_cast<uint8_t>(r), lvl_idx);
+                    part_has_any_bomb = true;
+                    if (bk < part_min_bomb_key) part_min_bomb_key = bk;
+                    if (bk > part_max_bomb_key) part_max_bomb_key = bk;
+                }
+            }
+        }
+        if (pw > 0) {
+            part_kind_mask[KIND_SINGLE_IDX] |= static_cast<uint16_t>(1u << 12);
+        }
+        if (part_h.bj_cnt >= 1) part_kind_mask[KIND_SINGLE_IDX] |= static_cast<uint16_t>(1u << 13);
+        if (part_h.rj_cnt >= 1) part_kind_mask[KIND_SINGLE_IDX] |= static_cast<uint16_t>(1u << 14);
+        if (part_h.bj_cnt >= 2) part_kind_mask[KIND_PAIR_IDX] |= static_cast<uint16_t>(1u << 13);
+        if (part_h.rj_cnt >= 2) part_kind_mask[KIND_PAIR_IDX] |= static_cast<uint16_t>(1u << 14);
+
+        // Straight [3..12]
+        for (int w = 0; w < 10; ++w) {
+            if (std::popcount(static_cast<uint16_t>(part_nat_mask & FLUSH_WINDOW_MASK[w])) + pw >= 5) {
+                part_kind_mask[KIND_STRAIGHT_IDX] |= static_cast<uint16_t>(1u << (w + 3));
+            }
+        }
+        // StraightPair [1..12]
+        for (int w = 0; w < 12; ++w) {
+            int need = 0;
+            for (int k = 0; k < 3; ++k) {
+                const int c = static_cast<int>(part_h.nat_rank_cnt[SP_WINDOWS_LOCAL[w][k]]);
+                if (c < 2) need += (2 - c);
+            }
+            if (need <= pw) {
+                part_kind_mask[KIND_STRAIGHT_PAIR_IDX] |= static_cast<uint16_t>(1u << (w + 1));
+            }
+        }
+        // StraightTriple [0..12]
+        for (int w = 0; w < 13; ++w) {
+            int need = 0;
+            for (int k = 0; k < 2; ++k) {
+                const int c = static_cast<int>(part_h.nat_rank_cnt[ST_WINDOWS_LOCAL[w][k]]);
+                if (c < 3) need += (3 - c);
+            }
+            if (need <= pw) {
+                part_kind_mask[KIND_STRAIGHT_TRIPLE_IDX] |= static_cast<uint16_t>(1u << w);
+            }
+        }
+        // StraightFlush & FourKings bomb keys
+        for (int s = 0; s < 4; ++s) {
+            const uint16_t sm = part_h.suit_mask[s];
+            for (int w = 0; w < 10; ++w) {
+                if (std::popcount(static_cast<uint16_t>(sm & FLUSH_WINDOW_MASK[w])) + pw >= 5) {
+                    const uint32_t bk = bomb_beat_key(
+                        KIND_STRAIGHT_FLUSH_IDX, 5, static_cast<uint8_t>(w + 3), lvl_idx
+                    );
+                    part_has_any_bomb = true;
+                    if (bk < part_min_bomb_key) part_min_bomb_key = bk;
+                    if (bk > part_max_bomb_key) part_max_bomb_key = bk;
+                }
+            }
+        }
+        if (part_h.bj_cnt == 2 && part_h.rj_cnt == 2) {
+            const uint32_t bk = bomb_beat_key(KIND_FOUR_KINGS_IDX, 4, RJ_RANK_IDX, lvl_idx);
+            part_has_any_bomb = true;
+            if (bk < part_min_bomb_key) part_min_bomb_key = bk;
+            if (bk > part_max_bomb_key) part_max_bomb_key = bk;
+        }
+    }
+
+    // Exact 1-turn finishing moves for partner when partner.total <= 10
+    CompactAction part_finish_acts[32]{};
+    int part_finish_cnt = 0;
+    if (part_active && part_h.total <= 10) {
+        ActionList tmp_al;
+        generate_canonical_actions(part_h, lvl_idx, true, KIND_PASS_IDX, PASS_RANK_IDX, 0, tmp_al);
+        for (int i = 0; i < tmp_al.size() && part_finish_cnt < 32; ++i) {
+            if (tmp_al[i].n_cards == part_h.total) {
+                part_finish_acts[part_finish_cnt++] = tmp_al[i];
+            }
+        }
+    }
+    const bool part_can_finish_1t = (part_finish_cnt > 0);
+    const bool part_can_finish_2t = part_active && (part_can_finish_1t || part_m.est_turns <= 2.0f);
+
+    // Helper: check if partner can beat (kind, rank, size) with non-bomb, plus min strength gap
+    auto partner_beats_nonbomb = [&](uint8_t k, uint8_t r, uint8_t sz, float& out_gap) noexcept -> bool {
+        out_gap = 0.0f;
+        if (!part_active || k == KIND_PASS_IDX || IS_BOMB_KIND_LUT[k]) {
+            return false;
+        }
+        if (k == KIND_STRAIGHT_IDX && sz != 5) return false;
+        if (k == KIND_TRIPLE_PLUS_IDX && sz != 5) return false;
+        if ((k == KIND_STRAIGHT_PAIR_IDX || k == KIND_STRAIGHT_TRIPLE_IDX) && sz != 6) return false;
+        const int str = IS_SEQUENCE_KIND_LUT[k]
+            ? static_cast<int>(r)
+            : static_cast<int>(LEVEL_RANK_STRENGTH[lvl_idx][r]);
+        if (str < 0 || str >= 15) {
+            return false;
+        }
+        const uint16_t hi_mask = static_cast<uint16_t>(
+            part_kind_mask[k] & static_cast<uint16_t>(~((1u << (str + 1)) - 1u))
+        );
+        if (hi_mask == 0) {
+            return false;
+        }
+        const int min_beat = std::countr_zero(hi_mask);
+        out_gap = static_cast<float>(min_beat - str) / 14.0f;
+        return true;
+    };
+
+    // Current trick answerability by partner
+    bool part_beats_trick_nb = false;
+    bool part_beats_trick_bomb = false;
+    bool part_beats_trick_bomb_only = false;
+    if (!table.trick.is_free_lead && table.trick.kind != KIND_PASS_IDX && part_active) {
+        float dummy_gap = 0.0f;
+        part_beats_trick_nb = partner_beats_nonbomb(
+            table.trick.kind, table.trick.rank, table.trick.size, dummy_gap
+        );
+        if (part_has_any_bomb) {
+            if (!IS_BOMB_KIND_LUT[table.trick.kind]) {
+                part_beats_trick_bomb = true;
+            } else {
+                const uint32_t tk = bomb_beat_key(
+                    table.trick.kind, table.trick.size, table.trick.rank, lvl_idx
+                );
+                part_beats_trick_bomb = (part_max_bomb_key > tk);
+            }
+        }
+        part_beats_trick_bomb_only = (!part_beats_trick_nb && part_beats_trick_bomb);
+    }
+
+    // 4. Write Partner State Vector [132]
+    if (out_partner_state_132 != nullptr) {
+        std::memset(out_partner_state_132, 0, static_cast<size_t>(PARTNER_STATE_DIM) * sizeof(float));
+        const uint8_t* perm = LEVEL_PERMS[lvl_idx];
+        for (int c = 0; c < CARD_DIM; ++c) {
+            out_partner_state_132[PARTNER_STATE_OFFSET_HAND_NAT + c] =
+                static_cast<float>(part_h.cnt[c]) * 0.5f;
+            out_partner_state_132[PARTNER_STATE_OFFSET_HAND_LVL + c] =
+                static_cast<float>(part_h.cnt[perm[c]]) * 0.5f;
+        }
+
+        const int part_jokers = static_cast<int>(part_h.bj_cnt) + static_cast<int>(part_h.rj_cnt);
+        const int part_lvl_cards = static_cast<int>(part_h.nat_rank_cnt[lvl_idx]) + static_cast<int>(part_h.wild_cnt);
+        const int my_ctrl = static_cast<int>(my_h.bj_cnt) + static_cast<int>(my_h.rj_cnt)
+            + static_cast<int>(my_h.nat_rank_cnt[lvl_idx]) + static_cast<int>(my_h.wild_cnt);
+        const int part_ctrl = part_jokers + part_lvl_cards;
+        const int opp_ctrl = opp_bj + opp_rj + static_cast<int>(opp_nat_rank[lvl_idx]) + opp_wild;
+
+        out_partner_state_132[PARTNER_STATE_COL_WILD_COUNT] = static_cast<float>(part_h.wild_cnt) * 0.5f;
+        out_partner_state_132[PARTNER_STATE_COL_EST_TURNS] = part_m.est_turns / 15.0f;
+        out_partner_state_132[PARTNER_STATE_COL_STRANDED_LOW_SINGLES] =
+            static_cast<float>(part_m.stranded_low_singles) / 15.0f;
+        out_partner_state_132[PARTNER_STATE_COL_NAT_STRAIGHTS] =
+            static_cast<float>(std::min(part_m.nat_straights, 6)) / 6.0f;
+        out_partner_state_132[PARTNER_STATE_COL_TRIPLE_PLUS_FEAS] =
+            static_cast<float>(std::min(part_m.tp_feas, 6)) / 6.0f;
+        out_partner_state_132[PARTNER_STATE_COL_TOTAL_BOMBS_SF] =
+            static_cast<float>(std::min(part_m.total_bombs_sf, 6)) / 6.0f;
+        out_partner_state_132[PARTNER_STATE_COL_MAX_BOMB_TIER] =
+            static_cast<float>(part_m.max_bomb_tier) / 5.0f;
+        out_partner_state_132[PARTNER_STATE_COL_OPEN_STRENGTH] =
+            static_cast<float>(part_m.open_strength) / 10.0f;
+        out_partner_state_132[PARTNER_STATE_COL_JOKERS] = static_cast<float>(part_jokers) * 0.25f;
+        out_partner_state_132[PARTNER_STATE_COL_LEVEL_CARDS] = static_cast<float>(part_lvl_cards) * 0.125f;
+        out_partner_state_132[PARTNER_STATE_COL_CAN_FINISH_1TURN] = part_can_finish_1t ? 1.0f : 0.0f;
+        out_partner_state_132[PARTNER_STATE_COL_CAN_FINISH_2TURNS] = part_can_finish_2t ? 1.0f : 0.0f;
+
+        const float turns_diff = part_active
+            ? std::clamp((my_m.est_turns - part_m.est_turns) / 10.0f, -1.0f, 1.0f)
+            : 0.0f;
+        const float min_team_turns = part_active
+            ? std::min(my_m.est_turns, part_m.est_turns)
+            : my_m.est_turns;
+        const int team_max_bomb_tier = std::max(my_m.max_bomb_tier, part_m.max_bomb_tier);
+        const bool team_unbeatable_bomb = (team_max_bomb_tier > opp_max_bomb_tier)
+            || (my_m.max_bomb_tier == 5 || part_m.max_bomb_tier == 5);
+        const bool perfect_info_endgame = (next_h.total == 0 || prev_h.total == 0);
+
+        out_partner_state_132[PARTNER_STATE_COL_TURNS_DIFF] = turns_diff;
+        out_partner_state_132[PARTNER_STATE_COL_MIN_TEAM_TURNS] = min_team_turns / 15.0f;
+        out_partner_state_132[PARTNER_STATE_COL_TEAM_BOMBS_SF] =
+            static_cast<float>(std::min(my_m.total_bombs_sf + part_m.total_bombs_sf, 8)) / 8.0f;
+        out_partner_state_132[PARTNER_STATE_COL_TEAM_CTRL_ADV] =
+            std::clamp(static_cast<float>((my_ctrl + part_ctrl) - opp_ctrl) / 12.0f, -1.0f, 1.0f);
+        out_partner_state_132[PARTNER_STATE_COL_OPP_CAN_FK] = opp_can_fk ? 1.0f : 0.0f;
+        out_partner_state_132[PARTNER_STATE_COL_OPP_MAX_BOMB_TIER] =
+            static_cast<float>(opp_max_bomb_tier) / 5.0f;
+        out_partner_state_132[PARTNER_STATE_COL_TEAM_UNBEATABLE_BOMB] = team_unbeatable_bomb ? 1.0f : 0.0f;
+        out_partner_state_132[PARTNER_STATE_COL_OPP_ALIVE_SF_WIN] =
+            static_cast<float>(std::min(opp_alive_sf, 10)) / 10.0f;
+        out_partner_state_132[PARTNER_STATE_COL_PARTNER_BEATS_TRICK_NB] = part_beats_trick_nb ? 1.0f : 0.0f;
+        out_partner_state_132[PARTNER_STATE_COL_PARTNER_BEATS_TRICK_BOMB] =
+            part_beats_trick_bomb_only ? 1.0f : 0.0f;
+        out_partner_state_132[PARTNER_STATE_COL_PERFECT_INFO_ENDGAME] = perfect_info_endgame ? 1.0f : 0.0f;
+        out_partner_state_132[PARTNER_STATE_COL_PARTNER_ACTIVE] = part_active ? 1.0f : 0.0f;
+    }
+
+    // 5. Write Per-Action Exact O(N) Synergy Matrix [N, 16]
+    if (out_action_synergy_Nx16 != nullptr) {
+        const int n_act = table.legal_actions.size();
+        std::memset(
+            out_action_synergy_Nx16,
+            0,
+            static_cast<size_t>(n_act) * static_cast<size_t>(PARTNER_SYNERGY_DIM) * sizeof(float)
+        );
+        const bool is_free_lead = table.trick.is_free_lead;
+        const bool trick_by_partner = (!is_free_lead && table.trick.greater_pos == abs_part);
+        const bool part_stuck = part_active && (part_m.est_turns >= 5.0f || part_m.stranded_low_singles >= 3);
+
+        // Quick helper: does partner have weak/dumpable cards in non-bomb kind k?
+        auto partner_has_weak_in_kind = [&](uint8_t k) noexcept -> bool {
+            if (!part_active || k == KIND_PASS_IDX || IS_BOMB_KIND_LUT[k]) return false;
+            if (IS_SEQUENCE_KIND_LUT[k]) {
+                return part_kind_mask[k] != 0;
+            }
+            return (part_kind_mask[k] & 0x00FFu) != 0;  // lvl strength < 8
+        };
+
+        for (int i = 0; i < n_act; ++i) {
+            const CompactAction& a = table.legal_actions[i];
+            float* row = out_action_synergy_Nx16 + static_cast<size_t>(i) * PARTNER_SYNERGY_DIM;
+
+            const bool is_pass = (a.kind == KIND_PASS_IDX);
+            const bool is_bomb = (!is_pass && IS_BOMB_KIND_LUT[a.kind]);
+            const bool is_finish = (!is_pass && a.n_cards == my_h.total);
+
+            // Estimate my turns after playing action `a`
+            float my_turns_after = my_m.est_turns;
+            if (is_finish) {
+                my_turns_after = 0.0f;
+            } else if (!is_pass) {
+                uint8_t rem_rank[NUM_LEVELS];
+                std::memcpy(rem_rank, my_h.nat_rank_cnt, NUM_LEVELS);
+                int rem_bj = static_cast<int>(my_h.bj_cnt);
+                int rem_rj = static_cast<int>(my_h.rj_cnt);
+                int rem_w = static_cast<int>(my_h.wild_cnt);
+                for (uint8_t k = 0; k < a.n_cards; ++k) {
+                    const uint8_t c = a.cards[k];
+                    if (c == BJ_CARD_IDX) --rem_bj;
+                    else if (c == RJ_CARD_IDX) --rem_rj;
+                    else if (c == w_idx) --rem_w;
+                    else --rem_rank[c % NUM_LEVELS];
+                }
+                const int rem_tot = static_cast<int>(my_h.total) - static_cast<int>(a.n_cards);
+                const HandTurnEstimate hte_a =
+                    estimate_hand_turns(rem_rank, rem_bj, rem_rj, rem_w, rem_tot, lvl_idx);
+                my_turns_after = hte_a.est_turns;
+            }
+
+            if (!is_pass) {
+                if (!is_bomb) {
+                    float beat_gap = 0.0f;
+                    const bool p_beats = partner_beats_nonbomb(a.kind, a.rank, a.n_cards, beat_gap);
+                    row[SYN_COL_PARTNER_BEATS_NB] = p_beats ? 1.0f : 0.0f;
+                    row[SYN_COL_PARTNER_BEAT_GAP] = p_beats ? beat_gap : 0.0f;
+                    if (is_free_lead && p_beats && partner_has_weak_in_kind(a.kind)) {
+                        row[SYN_COL_EXACT_FEED_WEAK] = 1.0f;
+                    }
+
+                    // Enemy-only higher cards check (natural rank for sequences, level-strength for non-sequences)
+                    int opp_hi = 0;
+                    if (IS_SEQUENCE_KIND_LUT[a.kind]) {
+                        opp_hi = (a.rank < NUM_LEVELS) ? opp_higher_by_nat_rank[a.rank] : 0;
+                    } else {
+                        const int lvl_r = static_cast<int>(LEVEL_RANK_STRENGTH[lvl_idx][a.rank]);
+                        opp_hi = (lvl_r >= 0 && lvl_r < 15) ? opp_higher_by_lvl_rank[lvl_r] : 0;
+                    }
+                    row[SYN_COL_HIGHEST_VS_OPPS_ONLY] = (opp_hi == 0) ? 1.0f : 0.0f;
+                    row[SYN_COL_OPP_HIGHER_NORM] =
+                        std::min(2.0f, static_cast<float>(opp_hi) / 16.0f);
+                } else {
+                    const int a_tier = action_bomb_tier_from_meta(a.kind, a.n_cards);
+                    row[SYN_COL_BOMB_GT_OPP_MAX] =
+                        (a_tier > opp_max_bomb_tier || a.kind == KIND_FOUR_KINGS_IDX) ? 1.0f : 0.0f;
+                    if (!is_free_lead && !trick_by_partner && part_active) {
+                        bool cheaper_part = part_beats_trick_nb;
+                        if (!cheaper_part && part_beats_trick_bomb) {
+                            const uint32_t my_bk = bomb_beat_key(a.kind, a.n_cards, a.rank, lvl_idx);
+                            if (part_min_bomb_key < my_bk) {
+                                // Only if partner's smaller bomb actually beats the trick
+                                if (!IS_BOMB_KIND_LUT[table.trick.kind] ||
+                                    part_min_bomb_key > bomb_beat_key(
+                                        table.trick.kind, table.trick.size, table.trick.rank, lvl_idx
+                                    )) {
+                                    cheaper_part = true;
+                                }
+                            }
+                        }
+                        row[SYN_COL_BOMB_PARTNER_CHEAPER] = cheaper_part ? 1.0f : 0.0f;
+                    }
+                }
+
+                // Exact 1-turn finish handoff check (both non-bomb and bomb!)
+                if (part_finish_cnt > 0) {
+                    bool fin_nb = false;
+                    bool fin_bomb = false;
+                    for (int f = 0; f < part_finish_cnt; ++f) {
+                        const CompactAction& fa = part_finish_acts[f];
+                        if (can_beat(fa.kind, fa.rank, fa.n_cards, a.kind, a.rank, a.n_cards, lvl_idx)) {
+                            if (IS_BOMB_KIND_LUT[fa.kind]) fin_bomb = true;
+                            else fin_nb = true;
+                        }
+                    }
+                    row[SYN_COL_PARTNER_FINISH_1T_NB] = fin_nb ? 1.0f : 0.0f;
+                    row[SYN_COL_PARTNER_FINISH_1T_BOMB] = fin_bomb ? 1.0f : 0.0f;
+                }
+
+                if (trick_by_partner && part_active && (my_turns_after + 1.0f < part_m.est_turns)) {
+                    row[SYN_COL_OVERRIDE_PARTNER_FASTER] = 1.0f;
+                }
+                if (is_finish && part_active && part_can_finish_2t) {
+                    row[SYN_COL_FINISH_JIEFENG_READY] = 1.0f;
+                }
+            } else {
+                // PASS action synergy
+                if (!trick_by_partner && !is_free_lead) {
+                    row[SYN_COL_PASS_PARTNER_BEATS_NB] = part_beats_trick_nb ? 1.0f : 0.0f;
+                    row[SYN_COL_PASS_PARTNER_NEEDS_BOMB] = part_beats_trick_bomb_only ? 1.0f : 0.0f;
+                } else if (trick_by_partner) {
+                    row[SYN_COL_PASS_PARTNER_CTRL_2T] = part_can_finish_2t ? 1.0f : 0.0f;
+                    row[SYN_COL_PASS_PARTNER_CTRL_STUCK] = part_stuck ? 1.0f : 0.0f;
+                }
+            }
+
+            const float team_min_after = part_active
+                ? std::min(my_turns_after, part_m.est_turns)
+                : my_turns_after;
+            row[SYN_COL_TEAM_MIN_TURNS_AFTER] = team_min_after / 15.0f;
+        }
+    }
 }
 
 }  // namespace danks_v5

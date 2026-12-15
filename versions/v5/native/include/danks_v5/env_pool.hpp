@@ -49,6 +49,7 @@ struct EpisodeSpec {
     uint8_t opponent_bucket = 0;          // 0..NUM_OPPONENT_BUCKETS-1 (0..4)
     uint8_t is_vaccine = 0;               // 0/1
     uint8_t record_seat_mask = 0;         // bit s => record trajectories for seat s
+    uint8_t team_shared_mask = 0;         // bit (seat&1) => seat sees partner hand (0=blind, 1=team0, 2=team1, 3=both)
     int32_t pfsp_entry_idx = -1;          // caller-assigned PFSP entry index (-1 if none)
     uint8_t seat_slot_id[4]{0, 0, 0, 0};  // 0..NUM_MODEL_SLOTS-1 per seat
     float seat_temp[4]{1.0f, 1.0f, 1.0f, 1.0f};
@@ -63,6 +64,9 @@ struct PollOutputBuffers {
     float* v5_hist = nullptr;             // [v5_max_batch, HISTORY_LEN, HISTORY_DIM]
     float* v5_actions = nullptr;          // [v5_max_actions, ACTION_DIM]
     int64_t* v5_offsets = nullptr;        // [v5_max_batch + 1]
+    float* v5_partner_state = nullptr;    // optional [v5_max_batch, PARTNER_STATE_DIM]
+    float* v5_partner_belief = nullptr;   // optional [v5_max_batch, PARTNER_BELIEF_GT_DIM]
+    float* v5_action_synergy = nullptr;   // optional [v5_max_actions, PARTNER_SYNERGY_DIM]
     int32_t v5_max_batch = 0;
     int32_t v5_max_actions = 0;
 
@@ -167,11 +171,17 @@ private:
         float nonrec_state[STATE_DIM]{};
         float nonrec_hist[HISTORY_LEN * HISTORY_DIM]{};
         std::vector<float> nonrec_actions;
+        float nonrec_partner_state[PARTNER_STATE_DIM]{};
+        float nonrec_partner_belief[PARTNER_BELIEF_GT_DIM]{};
+        std::vector<float> nonrec_action_synergy;
 
         // Pointers valid while state == READY_INFER / WAITING_GPU (v5 neural slots)
         const float* staged_state_ptr = nullptr;
         const float* staged_hist_ptr = nullptr;
         const float* staged_actions_ptr = nullptr;
+        const float* staged_partner_state_ptr = nullptr;
+        const float* staged_partner_belief_ptr = nullptr;
+        const float* staged_action_synergy_ptr = nullptr;
 
         SlotState state = SlotState::IDLE;
         uint16_t active_slot_mask = 0;    // bitmask of distinct model slots present in current spec

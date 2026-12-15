@@ -118,4 +118,17 @@ void encode_belief_targets_raw(
     float* out_bombs_15
 ) noexcept;
 
+// Encode Dual Shared-Hand extension (`danks_v5_dual_shared_v1`) from a FastTable snapshot:
+//   - `out_partner_state_132` : [PARTNER_STATE_DIM=132] partner hand + struct + team/opp bounds (optional if nullptr)
+//   - `out_partner_belief_21` : [PARTNER_BELIEF_GT_DIM=21] exact partner cat fractions [16] + 5 threats (optional if nullptr)
+//   - `out_action_synergy_Nx16`: [N, PARTNER_SYNERGY_DIM=16] per-action exact O(N) synergy features (optional if nullptr;
+//                                requires `seat == table.current_seat` when non-null)
+void encode_shared_partner_features(
+    const FastTable& table,
+    uint8_t seat,
+    float* out_partner_state_132,
+    float* out_partner_belief_21,
+    float* out_action_synergy_Nx16
+) noexcept;
+
 }  // namespace danks_v5

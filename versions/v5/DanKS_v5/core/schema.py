@@ -725,3 +725,92 @@ def _compute_schema_sha256() -> str:
 
 
 SCHEMA_SHA256: str = _compute_schema_sha256()
+
+# ---------------------------------------------------------------------------
+# Dual Shared-Hand Extension (`danks_v5_dual_shared_v1`, zero-OOD additive)
+# Strictly preserves base `SCHEMA_VERSION` and `SCHEMA_SHA256` bit-exact.
+# ---------------------------------------------------------------------------
+
+SHARED_SCHEMA_VERSION: str = "danks_v5_dual_shared_v1"
+
+# Partner state feature vector [132]:
+PARTNER_STATE_OFFSET_HAND_NAT: int = 0       # 54
+PARTNER_STATE_OFFSET_HAND_LVL: int = 54      # 54
+PARTNER_STATE_OFFSET_STRUCT: int = 108       # 12
+PARTNER_STATE_COL_WILD_COUNT: int = 108
+PARTNER_STATE_COL_EST_TURNS: int = 109
+PARTNER_STATE_COL_STRANDED_LOW_SINGLES: int = 110
+PARTNER_STATE_COL_NAT_STRAIGHTS: int = 111
+PARTNER_STATE_COL_TRIPLE_PLUS_FEAS: int = 112
+PARTNER_STATE_COL_TOTAL_BOMBS_SF: int = 113
+PARTNER_STATE_COL_MAX_BOMB_TIER: int = 114
+PARTNER_STATE_COL_OPEN_STRENGTH: int = 115
+PARTNER_STATE_COL_JOKERS: int = 116
+PARTNER_STATE_COL_LEVEL_CARDS: int = 117
+PARTNER_STATE_COL_CAN_FINISH_1TURN: int = 118
+PARTNER_STATE_COL_CAN_FINISH_2TURNS: int = 119
+PARTNER_STATE_OFFSET_TEAM: int = 120         # 12
+PARTNER_STATE_COL_TURNS_DIFF: int = 120
+PARTNER_STATE_COL_MIN_TEAM_TURNS: int = 121
+PARTNER_STATE_COL_TEAM_BOMBS_SF: int = 122
+PARTNER_STATE_COL_TEAM_CTRL_ADV: int = 123
+PARTNER_STATE_COL_OPP_CAN_FK: int = 124
+PARTNER_STATE_COL_OPP_MAX_BOMB_TIER: int = 125
+PARTNER_STATE_COL_TEAM_UNBEATABLE_BOMB: int = 126
+PARTNER_STATE_COL_OPP_ALIVE_SF_WIN: int = 127
+PARTNER_STATE_COL_PARTNER_BEATS_TRICK_NB: int = 128
+PARTNER_STATE_COL_PARTNER_BEATS_TRICK_BOMB: int = 129
+PARTNER_STATE_COL_PERFECT_INFO_ENDGAME: int = 130
+PARTNER_STATE_COL_PARTNER_ACTIVE: int = 131
+PARTNER_STATE_DIM: int = 132
+
+# Exact ground-truth partner belief override vector [21]:
+#   [0:16]  partner_cat_frac[16] = partner_cat_cnt[c] / unseen_total[c] (0 if unseen == 0)
+#   [16:21] partner 5 threats: [has_bomb, has_sf, has_big_bomb, has_high_ctrl, has_5card_combo]
+PARTNER_BELIEF_OFFSET_CAT_FRAC: int = 0
+PARTNER_BELIEF_OFFSET_THREATS: int = 16
+PARTNER_BELIEF_GT_DIM: int = 21
+
+# Per-action exact O(N) partner synergy vector [N, 16]:
+SYN_COL_PARTNER_BEATS_NB: int = 0
+SYN_COL_PARTNER_BEAT_GAP: int = 1
+SYN_COL_EXACT_FEED_WEAK: int = 2
+SYN_COL_PARTNER_FINISH_1T_NB: int = 3
+SYN_COL_PARTNER_FINISH_1T_BOMB: int = 4
+SYN_COL_PASS_PARTNER_BEATS_NB: int = 5
+SYN_COL_PASS_PARTNER_NEEDS_BOMB: int = 6
+SYN_COL_PASS_PARTNER_CTRL_2T: int = 7
+SYN_COL_PASS_PARTNER_CTRL_STUCK: int = 8
+SYN_COL_OVERRIDE_PARTNER_FASTER: int = 9
+SYN_COL_HIGHEST_VS_OPPS_ONLY: int = 10
+SYN_COL_OPP_HIGHER_NORM: int = 11
+SYN_COL_BOMB_GT_OPP_MAX: int = 12
+SYN_COL_BOMB_PARTNER_CHEAPER: int = 13
+SYN_COL_FINISH_JIEFENG_READY: int = 14
+SYN_COL_TEAM_MIN_TURNS_AFTER: int = 15
+PARTNER_SYNERGY_DIM: int = 16
+
+
+def _compute_shared_schema_sha256() -> str:
+    payload = {
+        "base_schema_sha256": SCHEMA_SHA256,
+        "shared_schema_version": SHARED_SCHEMA_VERSION,
+        "dims": {
+            "PARTNER_STATE_DIM": PARTNER_STATE_DIM,
+            "PARTNER_BELIEF_GT_DIM": PARTNER_BELIEF_GT_DIM,
+            "PARTNER_SYNERGY_DIM": PARTNER_SYNERGY_DIM,
+        },
+        "offsets": {
+            "PARTNER_STATE_OFFSET_HAND_NAT": PARTNER_STATE_OFFSET_HAND_NAT,
+            "PARTNER_STATE_OFFSET_HAND_LVL": PARTNER_STATE_OFFSET_HAND_LVL,
+            "PARTNER_STATE_OFFSET_STRUCT": PARTNER_STATE_OFFSET_STRUCT,
+            "PARTNER_STATE_OFFSET_TEAM": PARTNER_STATE_OFFSET_TEAM,
+            "PARTNER_BELIEF_OFFSET_THREATS": PARTNER_BELIEF_OFFSET_THREATS,
+            "SYN_COL_TEAM_MIN_TURNS_AFTER": SYN_COL_TEAM_MIN_TURNS_AFTER,
+        },
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+SHARED_SCHEMA_SHA256: str = _compute_shared_schema_sha256()

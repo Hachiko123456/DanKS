@@ -27,6 +27,13 @@ struct SeatTrajectoryBuffer {
     std::vector<float> belief_dist;      // [T * BELIEF_SEATS * BELIEF_CATS]
     std::vector<float> belief_mask;      // [T * BELIEF_CATS]
     std::vector<float> belief_bombs;     // [T * BELIEF_BOMB_DIM]
+    std::vector<int32_t> step_idx;       // [T] global FastTable::step_count at decision time
+
+    // Optional Dual Shared-Hand buffers (populated only when record_shared_partner == true)
+    bool has_shared_partner = false;
+    std::vector<float> partner_state;     // [T * PARTNER_STATE_DIM]
+    std::vector<float> partner_belief_gt; // [T * PARTNER_BELIEF_GT_DIM]
+    std::vector<float> action_synergy;    // [sum_N * PARTNER_SYNERGY_DIM]
 
     int32_t decision_steps = 0;
 
@@ -50,7 +57,11 @@ struct SeatTrajectoryBuffer {
         float logp,
         float** out_state_ptr = nullptr,
         float** out_hist_ptr = nullptr,
-        float** out_actions_ptr = nullptr
+        float** out_actions_ptr = nullptr,
+        bool record_shared_partner = false,
+        float** out_partner_state_ptr = nullptr,
+        float** out_partner_belief_ptr = nullptr,
+        float** out_action_synergy_ptr = nullptr
     );
 
     // Patch chosen_local_idx and old_logp for the most recently appended step after GPU inference.
@@ -72,6 +83,7 @@ struct EpisodeSummary {
     uint8_t opponent_bucket = 0;
     uint8_t is_vaccine = 0;
     uint8_t record_seat_mask = 0;
+    uint8_t team_shared_mask = 0;
     int32_t pfsp_entry_idx = -1;
     int32_t steps = 0;
     int32_t recorded_trajs = 0;
@@ -105,6 +117,10 @@ struct RolloutData {
     std::vector<float> belief_dist;      // [total_T * BELIEF_SEATS * BELIEF_CATS]
     std::vector<float> belief_mask;      // [total_T * BELIEF_CATS]
     std::vector<float> belief_bombs;     // [total_T * BELIEF_BOMB_DIM]
+    std::vector<int32_t> step_idx;       // [total_T] global table step_count
+    std::vector<float> partner_state;     // empty or [total_T * PARTNER_STATE_DIM]
+    std::vector<float> partner_belief_gt; // empty or [total_T * PARTNER_BELIEF_GT_DIM]
+    std::vector<float> action_synergy;    // empty or [total_A * PARTNER_SYNERGY_DIM]
     std::vector<EpisodeSummary> summaries;
 
     inline int64_t num_steps() const noexcept {

@@ -32,6 +32,9 @@ from DanKS_v5.core.schema import (
     HISTORY_DIM,
     HISTORY_LEN,
     NUM_OPPONENT_BUCKETS,
+    PARTNER_BELIEF_GT_DIM,
+    PARTNER_STATE_DIM,
+    PARTNER_SYNERGY_DIM,
     STATE_DIM,
 )
 
@@ -94,6 +97,9 @@ class CSRMinibatch:
     returns: Tensor | None = None         # [B] float32
     opponent_bucket: Tensor | None = None # [B] int64 (0..NUM_OPPONENT_BUCKETS-1, default 0..4)
     ref_log_probs: Tensor | None = None   # [sum_N] float32
+    partner_state: Tensor | None = None   # optional [B, 132] float32 (Dual Shared-Hand)
+    partner_belief_gt: Tensor | None = None  # optional [B, 21] float32
+    action_synergy: Tensor | None = None  # optional [sum_N, 16] float32
 
     @property
     def num_steps(self) -> int:
@@ -193,6 +199,9 @@ class CSRRolloutBuffer:
         self._chunk_belief_bombs: list[np.ndarray] = []
         self._chunk_next_value: list[np.ndarray] = []
         self._chunk_opponent_bucket: list[np.ndarray] = []
+        self._chunk_partner_state: list[np.ndarray] = []
+        self._chunk_partner_belief_gt: list[np.ndarray] = []
+        self._chunk_action_synergy: list[np.ndarray] = []
 
         self._pending_actions: list[np.ndarray] = []
         self._pending_lengths: list[int] = []
@@ -241,6 +250,9 @@ class CSRRolloutBuffer:
         self.advantages: np.ndarray | None = None
         self.raw_advantages: np.ndarray | None = None
         self.returns: np.ndarray | None = None
+        self.partner_state: np.ndarray | None = None
+        self.partner_belief_gt: np.ndarray | None = None
+        self.action_synergy: np.ndarray | None = None
 
         self._gpu_resident_device: torch.device | None = None
         self._gpu_tensors: dict[str, Tensor | None] | None = None
@@ -367,6 +379,15 @@ class CSRRolloutBuffer:
                     _up(self.returns)
                     if self._gae_computed and self.returns is not None
                     else None
+                ),
+                "partner_state": (
+                    _up(self.partner_state) if self.partner_state is not None else None
+                ),
+                "partner_belief_gt": (
+                    _up(self.partner_belief_gt) if self.partner_belief_gt is not None else None
+                ),
+                "action_synergy": (
+                    _up(self.action_synergy) if self.action_synergy is not None else None
                 ),
             }
         except torch.cuda.OutOfMemoryError:
@@ -608,6 +629,9 @@ class CSRRolloutBuffer:
         belief_bombs: np.ndarray | None = None,
         next_value: np.ndarray | None = None,
         opponent_bucket: np.ndarray | None = None,
+        partner_state: np.ndarray | None = None,
+        partner_belief_gt: np.ndarray | None = None,
+        action_synergy: np.ndarray | None = None,
     ) -> None:
         """Append a pre-packed CSR chunk of B transitions."""
         if (offsets is None) == (lengths is None):
@@ -736,6 +760,54 @@ class CSRRolloutBuffer:
         self._chunk_next_value.append(nv)
         self._chunk_opponent_bucket.append(opp_b)
 
+        if partner_state is not None:
+            ps_arr = _copy_c_array(partner_state, np.float32)
+            if ps_arr.shape != (batch_size, PARTNER_STATE_DIM):
+                raise ValueError(
+                    f"partner_state shape {ps_arr.shape} != {(batch_size, PARTNER_STATE_DIM)}"
+                )
+            pb_arr = (
+                np.zeros((batch_size, PARTNER_BELIEF_GT_DIM), dtype=np.float32)
+                if partner_belief_gt is None
+                else _copy_c_array(partner_belief_gt, np.float32)
+            )
+            if pb_arr.shape != (batch_size, PARTNER_BELIEF_GT_DIM):
+                raise ValueError(
+                    f"partner_belief_gt shape {pb_arr.shape} != {(batch_size, PARTNER_BELIEF_GT_DIM)}"
+                )
+            syn_arr = (
+                np.zeros((total_tok, PARTNER_SYNERGY_DIM), dtype=np.float32)
+                if action_synergy is None
+                else _copy_c_array(action_synergy, np.float32)
+            )
+            if syn_arr.shape != (total_tok, PARTNER_SYNERGY_DIM):
+                raise ValueError(
+                    f"action_synergy shape {syn_arr.shape} != {(total_tok, PARTNER_SYNERGY_DIM)}"
+                )
+            if not self._chunk_partner_state and self._num_steps > 0:
+                self._chunk_partner_state.append(
+                    np.zeros((self._num_steps, PARTNER_STATE_DIM), dtype=np.float32)
+                )
+                self._chunk_partner_belief_gt.append(
+                    np.zeros((self._num_steps, PARTNER_BELIEF_GT_DIM), dtype=np.float32)
+                )
+                self._chunk_action_synergy.append(
+                    np.zeros((self._num_action_tokens, PARTNER_SYNERGY_DIM), dtype=np.float32)
+                )
+            self._chunk_partner_state.append(ps_arr)
+            self._chunk_partner_belief_gt.append(pb_arr)
+            self._chunk_action_synergy.append(syn_arr)
+        elif self._chunk_partner_state:
+            self._chunk_partner_state.append(
+                np.zeros((batch_size, PARTNER_STATE_DIM), dtype=np.float32)
+            )
+            self._chunk_partner_belief_gt.append(
+                np.zeros((batch_size, PARTNER_BELIEF_GT_DIM), dtype=np.float32)
+            )
+            self._chunk_action_synergy.append(
+                np.zeros((total_tok, PARTNER_SYNERGY_DIM), dtype=np.float32)
+            )
+
         self._num_steps += batch_size
         self._num_action_tokens += total_tok
         self._finalized = False
@@ -777,6 +849,9 @@ class CSRRolloutBuffer:
             self.advantages = None
             self.raw_advantages = None
             self.returns = None
+            self.partner_state = None
+            self.partner_belief_gt = None
+            self.action_synergy = None
             self._finalized = True
             return self
 
@@ -859,6 +934,24 @@ class CSRRolloutBuffer:
         self._chunk_belief_mask = [self.belief_mask]
         self._chunk_belief_bombs = [self.belief_bombs]
         self._chunk_next_value = [self.next_value]
+
+        if self._chunk_partner_state:
+            self.partner_state = np.ascontiguousarray(
+                np.concatenate(self._chunk_partner_state, axis=0), dtype=np.float32
+            )
+            self.partner_belief_gt = np.ascontiguousarray(
+                np.concatenate(self._chunk_partner_belief_gt, axis=0), dtype=np.float32
+            )
+            self.action_synergy = np.ascontiguousarray(
+                np.concatenate(self._chunk_action_synergy, axis=0), dtype=np.float32
+            )
+            self._chunk_partner_state = [self.partner_state]
+            self._chunk_partner_belief_gt = [self.partner_belief_gt]
+            self._chunk_action_synergy = [self.action_synergy]
+        else:
+            self.partner_state = None
+            self.partner_belief_gt = None
+            self.action_synergy = None
 
         self._finalized = True
         return self
@@ -1159,6 +1252,19 @@ class CSRRolloutBuffer:
             returns=ret_t,
             opponent_bucket=_to_t(self.opponent_bucket[idx_arr]),
             ref_log_probs=ref_lp_t,
+            partner_state=(
+                _to_t(self.partner_state[idx_arr]) if self.partner_state is not None else None
+            ),
+            partner_belief_gt=(
+                _to_t(self.partner_belief_gt[idx_arr])
+                if self.partner_belief_gt is not None
+                else None
+            ),
+            action_synergy=(
+                _to_t(self.action_synergy[gather_idx])
+                if self.action_synergy is not None
+                else None
+            ),
         )
         mb._cached_num_decision_steps = int(self.decision_mask[idx_arr].sum())  # type: ignore[attr-defined]
         mb._cached_num_wild_steps = int(  # type: ignore[attr-defined]
@@ -1240,6 +1346,13 @@ class CSRRolloutBuffer:
             returns=_sel_opt("returns"),
             opponent_bucket=_sel("opponent_bucket"),
             ref_log_probs=ref_lp_t,
+            partner_state=_sel_opt("partner_state"),
+            partner_belief_gt=_sel_opt("partner_belief_gt"),
+            action_synergy=(
+                gpu["action_synergy"].index_select(0, gather_idx_t)  # type: ignore[union-attr]
+                if gpu.get("action_synergy") is not None
+                else None
+            ),
         )
         assert self.decision_mask is not None
         assert self.partner_mode is not None

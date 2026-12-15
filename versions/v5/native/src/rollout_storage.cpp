@@ -49,6 +49,7 @@ SeatTrajectoryBuffer::SeatTrajectoryBuffer() {
     belief_dist.reserve(INIT_STEPS * static_cast<size_t>(BELIEF_SEATS * BELIEF_CATS));
     belief_mask.reserve(INIT_STEPS * static_cast<size_t>(BELIEF_CATS));
     belief_bombs.reserve(INIT_STEPS * static_cast<size_t>(BELIEF_BOMB_DIM));
+    step_idx.reserve(INIT_STEPS);
 }
 
 void SeatTrajectoryBuffer::clear() noexcept {
@@ -64,6 +65,11 @@ void SeatTrajectoryBuffer::clear() noexcept {
     belief_dist.clear();
     belief_mask.clear();
     belief_bombs.clear();
+    step_idx.clear();
+    has_shared_partner = false;
+    partner_state.clear();
+    partner_belief_gt.clear();
+    action_synergy.clear();
     decision_steps = 0;
 }
 
@@ -75,7 +81,11 @@ void SeatTrajectoryBuffer::append_from_table(
     float logp,
     float** out_state_ptr,
     float** out_hist_ptr,
-    float** out_actions_ptr
+    float** out_actions_ptr,
+    bool record_shared_partner,
+    float** out_partner_state_ptr,
+    float** out_partner_belief_ptr,
+    float** out_action_synergy_ptr
 ) {
     const int n_act = table.legal_actions.size();
     if (n_act <= 0) {
@@ -97,9 +107,19 @@ void SeatTrajectoryBuffer::append_from_table(
             belief_dist.reserve(EP_STEPS * static_cast<size_t>(BELIEF_SEATS * BELIEF_CATS));
             belief_mask.reserve(EP_STEPS * static_cast<size_t>(BELIEF_CATS));
             belief_bombs.reserve(EP_STEPS * static_cast<size_t>(BELIEF_BOMB_DIM));
+            step_idx.reserve(EP_STEPS);
         }
         if (flat_actions.capacity() < EP_ACTIONS * static_cast<size_t>(ACTION_DIM)) {
             flat_actions.reserve(EP_ACTIONS * static_cast<size_t>(ACTION_DIM));
+        }
+        if (record_shared_partner) {
+            if (partner_state.capacity() < EP_STEPS * static_cast<size_t>(PARTNER_STATE_DIM)) {
+                partner_state.reserve(EP_STEPS * static_cast<size_t>(PARTNER_STATE_DIM));
+                partner_belief_gt.reserve(EP_STEPS * static_cast<size_t>(PARTNER_BELIEF_GT_DIM));
+            }
+            if (action_synergy.capacity() < EP_ACTIONS * static_cast<size_t>(PARTNER_SYNERGY_DIM)) {
+                action_synergy.reserve(EP_ACTIONS * static_cast<size_t>(PARTNER_SYNERGY_DIM));
+            }
         }
     }
 
@@ -132,11 +152,29 @@ void SeatTrajectoryBuffer::append_from_table(
     encode_privileged_full_state(table, seat, partner_mode, state_ptr, full_ptr);
     encode_belief_targets(table, seat, bd_ptr, bm_ptr, bb_ptr);
 
+    float* ps_ptr = nullptr;
+    float* pb_ptr = nullptr;
+    float* syn_ptr = nullptr;
+    if (record_shared_partner) {
+        has_shared_partner = true;
+        const size_t ps_off = partner_state.size();
+        const size_t pb_off = partner_belief_gt.size();
+        const size_t syn_off = action_synergy.size();
+        partner_state.resize(ps_off + static_cast<size_t>(PARTNER_STATE_DIM));
+        partner_belief_gt.resize(pb_off + static_cast<size_t>(PARTNER_BELIEF_GT_DIM));
+        action_synergy.resize(syn_off + static_cast<size_t>(n_act) * static_cast<size_t>(PARTNER_SYNERGY_DIM));
+        ps_ptr = partner_state.data() + ps_off;
+        pb_ptr = partner_belief_gt.data() + pb_off;
+        syn_ptr = action_synergy.data() + syn_off;
+        encode_shared_partner_features(table, seat, ps_ptr, pb_ptr, syn_ptr);
+    }
+
     lengths.push_back(static_cast<int64_t>(n_act));
     chosen_local_idx.push_back(chosen_idx);
     old_logp.push_back(logp);
     reward.push_back(0.0f);
     done.push_back(0u);
+    step_idx.push_back(static_cast<int32_t>(table.step_count));
 
     if (n_act > 1) {
         ++decision_steps;
@@ -150,6 +188,15 @@ void SeatTrajectoryBuffer::append_from_table(
     }
     if (out_actions_ptr != nullptr) {
         *out_actions_ptr = act_ptr;
+    }
+    if (out_partner_state_ptr != nullptr) {
+        *out_partner_state_ptr = ps_ptr;
+    }
+    if (out_partner_belief_ptr != nullptr) {
+        *out_partner_belief_ptr = pb_ptr;
+    }
+    if (out_action_synergy_ptr != nullptr) {
+        *out_action_synergy_ptr = syn_ptr;
     }
 }
 
@@ -194,6 +241,10 @@ void RolloutData::clear() noexcept {
     belief_dist.clear();
     belief_mask.clear();
     belief_bombs.clear();
+    step_idx.clear();
+    partner_state.clear();
+    partner_belief_gt.clear();
+    action_synergy.clear();
     summaries.clear();
 }
 
@@ -214,7 +265,10 @@ void RolloutStorage::commit_episode(
         if (traj.empty()) {
             continue;
         }
+        const size_t prev_steps = data_.lengths.size();
+        const size_t prev_actions = data_.flat_actions.size() / static_cast<size_t>(ACTION_DIM);
         const size_t n_steps = traj.lengths.size();
+        const size_t n_actions = traj.flat_actions.size() / static_cast<size_t>(ACTION_DIM);
 
         append_pod_vec(data_.flat_actions, traj.flat_actions);
         append_pod_vec(data_.lengths, traj.lengths);
@@ -235,6 +289,28 @@ void RolloutStorage::commit_episode(
         append_pod_vec(data_.belief_dist, traj.belief_dist);
         append_pod_vec(data_.belief_mask, traj.belief_mask);
         append_pod_vec(data_.belief_bombs, traj.belief_bombs);
+        append_pod_vec(data_.step_idx, traj.step_idx);
+
+        if (traj.has_shared_partner) {
+            if (data_.partner_state.empty() && prev_steps > 0) {
+                data_.partner_state.assign(prev_steps * static_cast<size_t>(PARTNER_STATE_DIM), 0.0f);
+                data_.partner_belief_gt.assign(prev_steps * static_cast<size_t>(PARTNER_BELIEF_GT_DIM), 0.0f);
+                data_.action_synergy.assign(prev_actions * static_cast<size_t>(PARTNER_SYNERGY_DIM), 0.0f);
+            }
+            append_pod_vec(data_.partner_state, traj.partner_state);
+            append_pod_vec(data_.partner_belief_gt, traj.partner_belief_gt);
+            append_pod_vec(data_.action_synergy, traj.action_synergy);
+        } else if (!data_.partner_state.empty()) {
+            data_.partner_state.insert(
+                data_.partner_state.end(), n_steps * static_cast<size_t>(PARTNER_STATE_DIM), 0.0f
+            );
+            data_.partner_belief_gt.insert(
+                data_.partner_belief_gt.end(), n_steps * static_cast<size_t>(PARTNER_BELIEF_GT_DIM), 0.0f
+            );
+            data_.action_synergy.insert(
+                data_.action_synergy.end(), n_actions * static_cast<size_t>(PARTNER_SYNERGY_DIM), 0.0f
+            );
+        }
     }
 }
 
